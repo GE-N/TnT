@@ -1,0 +1,79 @@
+{
+  "name": "Sample",
+  "yaml": "appId: com.example.Sample\n---\n- launchApp\n# tnt-check:home-ready\n# tnt-match:exact\n- assertVisible:\n    text: ^Home$\n# tnt-check:open-detail\n# tnt-match:exact\n- tapOn:\n    text: ^Detail$\n# tnt-check:detail-ready\n# tnt-match:exact\n- assertVisible:\n    text: ^Detail$\n",
+  "flows": {
+    "check-home.yaml": "appId: com.example.Sample\n---\n- assertVisible:\n    text: ^Home$\n"
+  },
+  "canvas": {
+    "screens": [
+      {
+        "id": "home",
+        "title": "Home",
+        "x": 40,
+        "y": 40,
+        "tests": [
+          {
+            "id": "home-ready",
+            "label": "Home",
+            "role": "assertion",
+            "reference": {"kind": "step", "file": "flow.yaml", "index": 1, "fingerprint": "draft"},
+            "check": {"visibility": "visible", "target": "text", "match": "exact", "value": "Home"}
+          },
+          {
+            "id": "open-detail",
+            "label": "Detail",
+            "role": "action",
+            "reference": {"kind": "step", "file": "flow.yaml", "index": 2, "fingerprint": "draft"},
+            "tap": {"target": "text", "match": "exact", "value": "Detail"}
+          }
+        ]
+      },
+      {
+        "id": "detail",
+        "title": "Detail",
+        "x": 420,
+        "y": 40,
+        "tests": [
+          {
+            "id": "detail-ready",
+            "label": "Detail",
+            "role": "assertion",
+            "reference": {"kind": "step", "file": "flow.yaml", "index": 3, "fingerprint": "draft"},
+            "check": {"visibility": "visible", "target": "text", "match": "exact", "value": "Detail"}
+          }
+        ]
+      }
+    ],
+    "edges": [
+      {
+        "id": "home-detail",
+        "from": "home",
+        "to": "detail",
+        "actionTestId": "open-detail",
+        "assertionTestId": "detail-ready",
+        "responseCondition": "Home → Detail"
+      }
+    ],
+    "paths": [
+      {
+        "id": "route",
+        "name": "Home → Detail",
+        "screenId": "home",
+        "scenarioId": "open-details",
+        "edgeIds": ["home-detail"]
+      }
+    ]
+  },
+  "scenarios": [
+    {
+      "id": "open-details",
+      "name": "Open details",
+      "authoring": "canvas",
+      "pathId": "route",
+      "steps": [],
+      "inputs": {},
+      "parameters": {},
+      "enabledHandlerIds": []
+    }
+  ]
+}

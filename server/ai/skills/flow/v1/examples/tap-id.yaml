@@ -1,0 +1,11 @@
+appId: com.example.Sample
+---
+- launchApp
+# tnt-check:open-detail
+# tnt-match:exact
+- tapOn:
+    id: ^open-details$
+# tnt-check:detail-ready
+# tnt-match:exact
+- assertVisible:
+    id: ^details-title$

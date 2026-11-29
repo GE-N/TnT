@@ -6,6 +6,7 @@ import {CONTRACT_VERSION, type Preview} from '../authoring/types.js';
 import {decodeDiagramImage, diagramUserMessage, isMermaidFlow, nextDiagramTurn, pathPrompt, proposeDiagram, type DiagramImage, type StoredDiagram} from './diagram.js';
 import {AiHttpError, CANT_READ_IMAGES, canAutoRetry, mapProviderFailure} from './errors.js';
 import {formatAiLog, type AiLogEvent} from './log.js';
+import {projectKnowledge} from './project-knowledge.js';
 import {assertUserPrompt, assembleCall, packPrompt, schemaAttachment, type PromptContext} from './prompt.js';
 import {assertAnswers, sanitizeQuestions, splitModelDraft, type ClarifyingAnswer, type ClarifyingQuestion} from './questions.js';
 import {MAX_REPAIR_ROUNDS, repairDecision, repairNote} from './repair.js';
@@ -400,7 +401,7 @@ export function createJobs(deps: {
     // response_format carries the schema, or the instructions do. Reserve whichever copy is not already in the prompt text.
     const schemaReserve = carriesSchema ? Buffer.byteLength(schemaAttachment(skills.flow.schema)) : 0;
     const packed = packPrompt({
-      prompt, appId, context: factsFrom(context), ...(draft !== undefined ? {draft} : {}),
+      prompt, appId, context: factsFrom(context), knowledge: projectKnowledge(workspace), ...(draft !== undefined ? {draft} : {}),
       ...(answers?.length ? {answers} : {}),
       ...(carriesSchema ? {} : {schema: skills.flow.schema}),
       extraBytes: schemaReserve,
