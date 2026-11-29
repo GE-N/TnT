@@ -1,0 +1,16 @@
+appId: com.example.Sample
+---
+- launchApp
+# tnt-check:detail-ready
+# tnt-match:exact
+- assertVisible:
+    text: ^Detail$
+# tnt-check:go-back
+# tnt-back
+# tnt-match:exact
+- tapOn:
+    text: ^Back$
+# tnt-check:home-ready
+# tnt-match:exact
+- assertVisible:
+    text: ^Home$

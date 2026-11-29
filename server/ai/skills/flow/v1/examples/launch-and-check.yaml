@@ -1,0 +1,7 @@
+appId: com.example.Sample
+---
+- launchApp
+# tnt-check:home-ready
+# tnt-match:exact
+- assertVisible:
+    text: ^Home$

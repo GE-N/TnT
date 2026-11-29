@@ -3,13 +3,15 @@ import {readFileSync} from 'node:fs';
 import {describe, test} from 'node:test';
 import Ajv2020 from 'ajv/dist/2020.js';
 import {createAi} from '../server/ai/index.js';
-import {packPrompt} from '../server/ai/prompt.js';
+import {PROJECT_KNOWLEDGE_BYTE_LIMIT, packPrompt} from '../server/ai/prompt.js';
+import {projectKnowledge} from '../server/ai/project-knowledge.js';
+import {loadBundledSample} from '../server/ai/flow-live-eval.js';
 import {createFakeProvider} from '../server/ai/providers/fake.js';
 import type {FlowModelProvider} from '../server/ai/providers/types.js';
 import {loadBundledSkills, loadSkill} from '../server/ai/skills.js';
 import {authoringFixture, exampleDraft, proofYaml} from './authoring-helpers.js';
 
-const FLOW_HASH = '1057aac4c3d9b258b541168b9009aa3f54506bda3e83cda0a0113ee044cfa191';
+const FLOW_HASH = 'a7a6b28f56e6f629c9173fe8fb311d33b779653b31818fe4abd3f1f2a4c3b656';
 
 type CheckSpec = {value: string};
 type ScreenSpec = {screenId: string; title: string; checks?: CheckSpec[]; checkCount?: number; checkValue?: string};
@@ -97,7 +99,7 @@ test('flow@1 is the bundled authoring skill and its hash covers the raw files', 
   assert.equal(JSON.stringify(skill.schema), golden.schema);
 });
 
-test('packPrompt system text and the flow schema match the pre-move golden', () => {
+test('packPrompt system text and the flow schema match the golden', () => {
   const skill = loadSkill('flow');
   const bare = packPrompt({prompt: 'Open the home screen', appId: 'com.example.TnTProof', context: emptyContext});
   const withSchema = packPrompt({prompt: 'Open the home screen', appId: 'com.example.TnTProof', context: emptyContext, schema: skill.schema});
@@ -249,6 +251,8 @@ describe('flow authoring eval', {concurrency: 1}, () => {
         for (const call of seen) {
           assert.equal(call.system, golden.systemWithSchema, item.id);
           assert.equal(call.system.startsWith(golden.system), true, item.id);
+          assert.equal(call.system.includes('Maestro 2.11.0'), true, item.id);
+          assert.equal(call.system.includes('launch-and-check.yaml'), true, item.id);
         }
       } finally {
         await ai.idle();
@@ -256,4 +260,94 @@ describe('flow authoring eval', {concurrency: 1}, () => {
       }
     });
   }
+
+  test('maestro know-how names only the commands the draft compiles to', () => {
+    const prompt = loadSkill('flow').prompt;
+    for (const command of ['launchApp', 'tapOn', 'assertVisible', 'assertNotVisible', 'inputText', 'runFlow', 'tnt-back', 'tnt-match:exact']) {
+      assert.equal(prompt.includes(command), true, command);
+    }
+    assert.equal(prompt.includes('Invalid Maestro YAML: use an appId header, --- separator, and command list.'), true);
+    assert.equal(prompt.includes('External file references and authored artifact paths are unsupported.'), true);
+    assert.equal(prompt.includes('Convert the command list to block YAML before editing canvas checks.'), true);
+    for (const invented of ['scrollUntilVisible', 'swipe', 'pressKey', 'extendedWaitUntil', 'assertTrue', 'openLink', 'eraseText', 'copyTextFrom', 'hideKeyboard', 'doubleTap']) {
+      assert.equal(prompt.includes(invented), false, invented);
+    }
+  });
+
+  test('the reference flows are 3 to 6 valid Maestro flows included in the skill', async () => {
+    const skill = loadSkill('flow');
+    assert.ok(skill.examples.length >= 3 && skill.examples.length <= 6, `expected 3 to 6 examples, found ${skill.examples.length}`);
+    const f = await authoringFixture();
+    try {
+      for (const example of skill.examples) {
+        assert.equal(skill.prompt.includes(example.body), true, example.name);
+        const preview = await f.service.preview({yaml: example.body});
+        assert.equal(preview.executionYaml.includes('appId:'), true, example.name);
+      }
+    } finally {
+      await f.cleanup();
+    }
+  });
+
+  test('scenario knowledge sends flows and visit order without repeating the screen catalog', async () => {
+    const sample = loadBundledSample();
+    const f = await authoringFixture();
+    const seen: string[] = [];
+    try {
+      await f.service.preview({yaml: sample.yaml, flows: sample.flows});
+      const workspace = await f.service.save({
+        id: f.workspace.id,
+        name: sample.name,
+        yaml: sample.yaml,
+        flows: sample.flows,
+        canvas: sample.canvas,
+        scenarios: sample.scenarios,
+        expectedRevision: f.workspace.metadata!.revision,
+      });
+      const knowledge = projectKnowledge(workspace);
+      assert.deepEqual(knowledge.scenarios, [{name: 'Open details', sequence: 'Home (visible, tap) → Detail (visible)'}]);
+      assert.deepEqual(knowledge.flows, [{name: 'check-home.yaml', commands: ['assertVisible']}]);
+      const ai = createAi({
+        root: f.root, authoring: f.service.authoring, readWorkspace: id => f.service.workspace(id), env: {}, secrets: memorySecrets(), log: () => {},
+        provider: createFakeProvider(({messages}) => {
+          seen.push(messages.map(message => message.content).join('\n'));
+          return {kind: 'ok', text: JSON.stringify({...exampleDraft, appId: 'com.example.Sample', questions: []})};
+        }),
+      });
+      const job = await settle(ai, (await ai.start({workspaceId: workspace.id, expectedRevision: workspace.metadata!.revision, prompt: 'Open details from home'})).id);
+      assert.equal(job.state, 'pending');
+      const user = seen[0] ?? '';
+      const knowledgeAt = user.indexOf('project knowledge (screens and targets stay listed above and are not repeated here):');
+      assert.ok(knowledgeAt > 0);
+      const catalog = user.slice(0, knowledgeAt);
+      const project = user.slice(knowledgeAt);
+      assert.equal(catalog.split('- home Home').length - 1, 1);
+      assert.equal(project.includes('- home Home'), false);
+      assert.equal(project.includes('^Home$'), false);
+      assert.equal(project.includes('check-home.yaml: assertVisible'), true);
+      assert.equal(project.includes('Open details: Home (visible, tap) → Detail (visible)'), true);
+      assert.equal(catalog.includes('screens 2:'), true);
+      assert.equal(project.includes('screens 2:'), false);
+      await ai.idle();
+    } finally {
+      await f.cleanup();
+    }
+  });
+
+  test('project knowledge is capped and marked trimmed', () => {
+    const command = 'tapOn';
+    const flows = Array.from({length: 30}, (_, index) => ({name: `flow-${index}.yaml`, commands: Array.from({length: 12}, () => command)}));
+    const scenarios = Array.from({length: 30}, (_, index) => ({name: `Scenario ${index}`, sequence: 'Home (visible, tap) → Detail (visible) → '.repeat(8)}));
+    const packed = packPrompt({
+      prompt: 'Open the home screen',
+      appId: 'com.example.TnTProof',
+      context: emptyContext,
+      knowledge: {flows, scenarios},
+    });
+    const section = packed.user.slice(packed.user.indexOf('project knowledge'));
+    assert.equal(packed.contextTrimmed, true);
+    assert.ok(Buffer.byteLength(section) <= PROJECT_KNOWLEDGE_BYTE_LIMIT, `knowledge is ${Buffer.byteLength(section)} bytes`);
+    assert.equal(packed.user.includes('Open the home screen'), true);
+    assert.equal(section.includes('flows omitted:'), true);
+  });
 });

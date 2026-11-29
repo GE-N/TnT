@@ -1,0 +1,11 @@
+appId: com.example.Sample
+---
+- launchApp
+# tnt-check:spinner-gone
+# tnt-match:exact
+- assertNotVisible:
+    text: ^Loading$
+# tnt-check:home-ready
+# tnt-match:contains
+- assertVisible:
+    text: .*Home.*
