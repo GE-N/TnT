@@ -265,10 +265,13 @@ test('AI flow authoring UI', async t => {
     try {
       await h.render();
       await h.openSettings();
-      await h.until(() => h.document.querySelector('[data-testid="ai-has-key"]')?.textContent?.startsWith('API key saved') === true, 'has key');
+      await h.until(() => h.document.querySelector('[data-testid="ai-has-key"]')?.textContent?.includes('Saved in Keychain') === true, 'has key');
       const key = h.document.querySelector('[data-testid="ai-api-key"]') as HTMLInputElement;
-      assert.equal(key.value, '');
-      assert.equal(key.type, 'password');
+      assert.equal(key.value, '••••••••');
+      assert.equal(key.readOnly, true);
+      assert.equal(key.type, 'text');
+      assert.ok(h.document.querySelector('[data-testid="ai-key-edit"] svg'));
+      assert.equal(h.document.querySelector('[aria-label="Edit API key"]')?.tagName, 'BUTTON');
       assert.equal(h.document.body.innerHTML.includes(SECRET), false);
       const settings = h.document.querySelector('[data-testid="ai-settings"]')?.textContent ?? '';
       assert.match(settings, /OpenRouter/);
@@ -276,7 +279,89 @@ test('AI flow authoring UI', async t => {
       assert.match(settings, /GitHub Copilot/);
       assert.equal(h.document.querySelector('.ai-settings-sheet'), null);
       assert.doesNotMatch(h.document.body.textContent ?? '', /ollama|lm studio/i);
+      const focusRule = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');
+      assert.match(focusRule, /\.ai-settings \.ai-key-row input\.ai-key-input:focus[^{]*\{[^}]*background:transparent/);
+      assert.match(focusRule, /\.ai-settings \.ai-key-row input\.ai-key-input:focus[^{]*\{[^}]*outline:none/);
+      assert.match(focusRule, /\.ai-settings \.ai-key-row input\.ai-key-input:focus[^{]*\{[^}]*box-shadow:none/);
     } finally { await h.cleanup(); }
+  });
+
+  await t.test('saving a key shows the mask, edit opens an empty field, and cancel keeps the stored key', async () => {
+    const h = await harness('ready', {unconfigured: true});
+    try {
+      await h.render();
+      await h.openSettings();
+      await h.until(() => /No API key saved/.test(h.document.querySelector('[data-testid="ai-has-key"]')?.textContent ?? ''), 'empty key');
+      const field = () => h.document.querySelector('[data-testid="ai-api-key"]') as HTMLInputElement;
+      assert.equal(field().readOnly, false);
+      assert.equal(field().value, '');
+      assert.equal(h.document.querySelector('[data-testid="ai-key-edit"]'), null);
+      await h.fill('Model', 'vendor/model');
+      await h.fill('API key', 'sk-mask-me');
+      await h.click('[data-testid="ai-save"]');
+      await h.until(() => /Saved in Keychain/.test(h.document.querySelector('[data-testid="ai-has-key"]')?.textContent ?? ''), 'saved mask');
+      assert.equal(field().value, '••••••••');
+      assert.equal(field().readOnly, true);
+      assert.equal(h.document.body.innerHTML.includes('sk-mask-me'), false);
+      assert.equal((h.ai.puts.at(-1) as {credential?: {action?: string}}).credential?.action, 'replace');
+      const puts = h.ai.puts.length;
+      await h.click('[data-testid="ai-key-edit"]');
+      assert.equal(field().readOnly, false);
+      assert.equal(field().value, '');
+      assert.ok(h.document.querySelector('[data-testid="ai-key-cancel"]'));
+      assert.equal(h.document.querySelector('[data-testid="ai-key-edit"]'), null);
+      await h.fill('API key', 'sk-discarded');
+      await h.click('[data-testid="ai-key-cancel"]');
+      assert.equal(field().value, '••••••••');
+      assert.equal(field().readOnly, true);
+      assert.equal(h.ai.puts.length, puts);
+      assert.equal(h.document.body.innerHTML.includes('sk-discarded'), false);
+      assert.match(h.document.querySelector('[data-testid="ai-has-key"]')?.textContent ?? '', /Saved in Keychain/);
+    } finally { await h.cleanup(); }
+  });
+
+  await t.test('remove asks before clearing a saved key', async () => {
+    const h = await harness('ready');
+    try {
+      await h.render();
+      await h.openSettings();
+      await h.until(() => /Saved in Keychain/.test(h.document.querySelector('[data-testid="ai-has-key"]')?.textContent ?? ''), 'saved');
+      await h.click('[data-testid="ai-remove-key"]');
+      const confirm = h.document.querySelector('[data-testid="ai-remove-confirm"]');
+      assert.match(confirm?.parentElement?.textContent ?? '', /Remove the saved OpenRouter key/);
+      await h.clickText('Keep key');
+      assert.equal(h.document.querySelector('[data-testid="ai-remove-confirm"]'), null);
+      assert.equal((h.document.querySelector('[data-testid="ai-api-key"]') as HTMLInputElement).value, '••••••••');
+      assert.equal(h.ai.puts.length, 0);
+      await h.click('[data-testid="ai-remove-key"]');
+      await h.click('[data-testid="ai-remove-confirm"]');
+      await h.until(() => /No API key saved/.test(h.document.querySelector('[data-testid="ai-has-key"]')?.textContent ?? ''), 'key removed');
+      const field = h.document.querySelector('[data-testid="ai-api-key"]') as HTMLInputElement;
+      assert.equal(field.readOnly, false);
+      assert.equal(field.value, '');
+      assert.equal(h.document.querySelector('[data-testid="ai-key-edit"]'), null);
+      assert.equal((h.ai.puts.at(-1) as {credential?: {action?: string}}).credential?.action, 'remove');
+    } finally { await h.cleanup(); }
+  });
+
+  await t.test('the masked hint follows session and dev env storage', async () => {
+    const session = await harness('ready', {keySource: 'session'});
+    try {
+      await session.render();
+      await session.openSettings();
+      await session.until(() => /Session only/.test(session.document.querySelector('[data-testid="ai-has-key"]')?.textContent ?? ''), 'session hint');
+      assert.match(session.document.body.textContent ?? '', /Forgotten when TnT restarts/);
+      assert.equal((session.document.querySelector('[data-testid="ai-api-key"]') as HTMLInputElement).value, '••••••••');
+    } finally { await session.cleanup(); }
+
+    const env = await harness('ready', {keySource: 'env'});
+    try {
+      await env.render();
+      await env.openSettings();
+      await env.until(() => /TNT_AI_API_KEY/.test(env.document.querySelector('[data-testid="ai-has-key"]')?.textContent ?? ''), 'env hint');
+      assert.equal((env.document.querySelector('[data-testid="ai-api-key"]') as HTMLInputElement).readOnly, true);
+      assert.equal(env.document.body.innerHTML.includes(SECRET), false);
+    } finally { await env.cleanup(); }
   });
 
   await t.test('a failed save does not start a generation', async () => {
@@ -299,6 +384,7 @@ test('AI flow authoring UI', async t => {
       await h.render();
       await h.openSettings();
       await h.until(() => !!h.document.querySelector('[data-testid="ai-api-key"]'), 'key field');
+      await editSavedKey(h);
       await h.fill('API key', 'sk-typed-key');
       h.ai.holdNextTest();
       await h.click('[data-testid="ai-test-connection"]');
@@ -328,6 +414,7 @@ test('AI flow authoring UI', async t => {
       assert.equal((h.ai.puts[0] as {credential?: {action?: string; apiKey?: string}}).credential?.action, 'keep');
       assert.equal(JSON.stringify(h.ai.puts[0]).includes('apiKey'), false);
       h.ai.failNextPut();
+      await editSavedKey(h);
       await h.fill('API key', 'sk-keep-me');
       await h.click('[data-testid="ai-save"]');
       await h.until(() => !!h.document.querySelector('[data-testid="ai-save-error"]'), 'save failed');
@@ -410,6 +497,7 @@ test('AI flow authoring UI', async t => {
       assert.ok(sheet);
       assert.doesNotMatch(sheet.textContent ?? '', /Show legacy canvas controls|Scenarios over shared screens/);
       assert.equal(h.document.activeElement, h.document.querySelector('[data-testid="ai-api-key"]'));
+      await editSavedKey(h);
       await h.fill('API key', 'sk-unsaved');
       await h.click('[data-testid="ai-settings-close"]');
       assert.ok(h.document.querySelector('[data-testid="ai-unsaved-guard"]'));
@@ -435,7 +523,7 @@ test('AI flow authoring UI', async t => {
     try {
       await h.render();
       await h.openSettings();
-      await h.until(() => /API key saved/.test(h.document.querySelector('[data-testid="ai-has-key"]')?.textContent ?? ''), 'settings loaded');
+      await h.until(() => /Saved in Keychain/.test(h.document.querySelector('[data-testid="ai-has-key"]')?.textContent ?? ''), 'settings loaded');
       const select = h.document.querySelector<HTMLSelectElement>('[data-testid="ai-provider"]');
       assert.ok(select);
       assert.equal(select.tagName, 'SELECT');
@@ -451,6 +539,7 @@ test('AI flow authoring UI', async t => {
       await chooseProvider(h, 'openrouter');
       await h.until(() => (h.document.querySelector('[data-testid="ai-provider"]') as HTMLSelectElement).value === 'openrouter', 'dropdown selects openrouter');
       assert.equal(h.document.querySelector('[aria-label="Base URL"]'), null);
+      await editSavedKey(h);
       await h.fill('API key', 'sk-unsaved-provider');
       await chooseProvider(h, 'openai-compatible');
       assert.ok(h.document.querySelector('[data-testid="ai-unsaved-guard"]'));
@@ -576,7 +665,11 @@ test('AI flow authoring UI', async t => {
       await h.fill('Model', 'vendor/model');
       await h.fill('API key', 'sk-fresh-key');
       await h.click('[data-testid="ai-save"]');
-      await h.until(() => /API key saved/.test(h.document.querySelector('[data-testid="ai-has-key"]')?.textContent ?? ''), 'key saved');
+      await h.until(() => /Saved in Keychain/.test(h.document.querySelector('[data-testid="ai-has-key"]')?.textContent ?? ''), 'key saved');
+      const savedField = h.document.querySelector('[data-testid="ai-api-key"]') as HTMLInputElement;
+      assert.equal(savedField.value, '••••••••');
+      assert.equal(savedField.readOnly, true);
+      assert.equal(h.document.body.innerHTML.includes('sk-fresh-key'), false);
       await h.click('[data-testid="ai-settings-close"]');
       await h.until(() => !h.document.querySelector('[data-testid="ai-settings"]'), 'settings closed');
       await h.fill('Ask AI', 'Pay the electric bill');
@@ -2092,7 +2185,7 @@ type Job = {id: string; workspaceId: string; baseRevision: number; state: 'runni
 type ScenarioService = ReturnType<typeof createScenarios>;
 
 type CatalogFixture = {id: string; name?: string};
-type HarnessOptions = {deviceId?: string; failSave?: boolean; unconfigured?: boolean; savedModel?: string; catalog?: CatalogFixture[]; failCatalog?: boolean};
+type HarnessOptions = {deviceId?: string; failSave?: boolean; unconfigured?: boolean; savedModel?: string; catalog?: CatalogFixture[]; failCatalog?: boolean; keySource?: 'keychain' | 'session' | 'env'};
 
 function wideCatalog(): CatalogFixture[] {
   const models: CatalogFixture[] = [];
@@ -2102,6 +2195,12 @@ function wideCatalog(): CatalogFixture[] {
   models.push({id: 'anthropic/claude-haiku-4.5'});
   models.push({id: 'custom/writer', name: 'House Claude draft'});
   return models;
+}
+
+async function editSavedKey(h: Awaited<ReturnType<typeof harness>>) {
+  await h.until(() => !!h.document.querySelector('[data-testid="ai-key-edit"]'), 'edit key');
+  await h.click('[data-testid="ai-key-edit"]');
+  await h.until(() => (h.document.querySelector('[data-testid="ai-api-key"]') as HTMLInputElement).readOnly === false, 'key editable');
 }
 
 async function chooseProvider(h: {dom: JSDOM; document: Document}, id: string) {
@@ -2275,7 +2374,7 @@ async function harness(mode: Mode, options: HarnessOptions = {}) {
 type FakeConfig = {
   settingsRevision: number;
   selected: 'openrouter' | 'openai-compatible' | 'copilot';
-  providers: Record<'openrouter' | 'openai-compatible', {model: string; baseUrl?: string; configured: boolean; keySource?: 'keychain' | 'session'; credentialRevision: number; storageAvailable: boolean}> & {copilot?: {model: string}};
+  providers: Record<'openrouter' | 'openai-compatible', {model: string; baseUrl?: string; configured: boolean; keySource?: 'keychain' | 'session' | 'env'; credentialRevision: number; storageAvailable: boolean}> & {copilot?: {model: string}};
 };
 
 function unconfiguredConfig(): FakeConfig {
@@ -2361,6 +2460,7 @@ function createFake(mode: Mode, service: ScenarioService, options: HarnessOption
   const modelQueries: string[] = [];
   const heldJobs = new Set<string>();
   let config: FakeConfig = options.unconfigured ? unconfiguredConfig() : savedConfig(options.savedModel);
+  if (options.keySource && !options.unconfigured) config.providers.openrouter.keySource = options.keySource;
   let released = false;
   let holdTest = false;
   let holdNext = false;

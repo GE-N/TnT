@@ -1143,7 +1143,11 @@ input:disabled,select:disabled,textarea:disabled{color:var(--muted);background:v
 .ai-settings input[aria-invalid="true"]{border-bottom-color:#b3261e;background:#fdf3f2}
 .ai-key-row{display:flex;align-items:center;gap:0;border-bottom:1.5px solid #0a84ff}
 .ai-settings .ai-key-row input:not([type="radio"]){border-bottom:0;flex:1;min-width:0}
+.ai-settings .ai-key-row input.ai-key-input:focus,.ai-settings .ai-key-row input.ai-key-input:focus-visible{outline:none;background:transparent;box-shadow:none}
+.ai-settings .ai-key-mask,.ai-settings input.ai-key-mask:read-only{color:#253041;-webkit-text-fill-color:#253041;letter-spacing:2px;cursor:default;background:transparent}
 .ai-settings .ai-key-row button{padding:0 0 0 8px;min-height:44px;background:transparent;border:0;box-shadow:none}
+.ai-settings .ai-key-row button.ai-key-edit{display:inline-flex;align-items:center;justify-content:center;width:44px;min-width:44px;margin:0;padding:0;border:0;border-radius:0;background:transparent;box-shadow:none;color:#0a63d1}
+.ai-settings .ai-key-row button.ai-key-edit svg{display:block}
 .ai-settings .ai-account{display:flex;align-items:center;gap:8px;margin:8px 0 0;font-size:13px;font-weight:600;line-height:20px;color:#253041}
 .ai-settings .ai-group>.ai-account:first-child,.ai-settings .ai-copilot-block>.ai-account{margin-top:0;font-size:14px}
 .ai-settings .ai-account.is-checking,.ai-settings .ai-copilot-muted{color:#5f6368;font-weight:500}
