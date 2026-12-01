@@ -100,12 +100,14 @@ function keyProblem(value: string) {
   return '';
 }
 
+const KEY_MASK = '••••••••';
+
 function statusText(config: AiPublicConfig | undefined, id: KeyedProviderId) {
   const entry = config?.providers?.[id];
   if (!entry?.configured) return 'No API key saved';
   if (entry.keySource === 'env') return 'API key saved (from TNT_AI_API_KEY, dev only)';
-  if (entry.keySource === 'session') return 'API key active · Forgotten when TnT restarts';
-  return 'API key saved';
+  if (entry.keySource === 'session') return 'Session only';
+  return 'Saved in Keychain';
 }
 
 function testFailure(id: KeyedProviderId, code?: string, message?: string) {
@@ -139,6 +141,7 @@ export const AiSettings = forwardRef<AiSettingsHandle, {token: string; focusNonc
   const [failure, setFailure] = useState('');
   const [busy, setBusy] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const [editingKey, setEditingKey] = useState(false);
   const [sessionOffer, setSessionOffer] = useState(false);
   const [pending, setPending] = useState<Pending>(null);
   const [catalog, setCatalog] = useState<{provider: ProviderId; models: CatalogModel[]; failed: boolean; loading: boolean; query: string; open: boolean}>({provider: 'openrouter', models: [], failed: false, loading: false, query: '', open: false});
@@ -217,12 +220,6 @@ export const AiSettings = forwardRef<AiSettingsHandle, {token: string; focusNonc
   }, [client, provider, copilotNonce]);
 
   useEffect(() => {
-    if (!focusNonce) return;
-    if (providerRef.current === 'copilot') selectRef.current?.focus();
-    else keyRef.current?.focus();
-  }, [focusNonce]);
-
-  useEffect(() => {
     if (!catalog.open || catalog.failed) return;
     searchRef.current?.focus();
   }, [catalog.open, catalog.failed, catalog.provider]);
@@ -237,6 +234,12 @@ export const AiSettings = forwardRef<AiSettingsHandle, {token: string; focusNonc
   const modelValue = provider === 'copilot' ? copilotForm.model : (slice?.model ?? '');
   const modelProblem = modelValue.trim() && !MODEL_PATTERN.test(modelValue.trim()) ? 'Provide a model name.' : '';
   const hasSavedKey = !!saved?.configured;
+  const masked = !!slice && hasSavedKey && !editingKey && slice.apiKey.length === 0;
+  useEffect(() => {
+    if (!focusNonce) return;
+    if (providerRef.current === 'copilot') selectRef.current?.focus();
+    else keyRef.current?.focus();
+  }, [focusNonce, masked]);
   const canUseKey = provider === 'copilot' ? copilot.kind === 'ready' && copilot.status.signedIn : (slice ? slice.apiKey.length > 0 || hasSavedKey : false);
   const canCommit = provider === 'copilot'
     ? copilot.kind === 'ready' && copilot.status.installed && copilot.status.signedIn && !!copilotForm.model.trim() && !modelProblem
@@ -270,6 +273,7 @@ export const AiSettings = forwardRef<AiSettingsHandle, {token: string; focusNonc
     if (next === provider) return true;
     if (unsavedKey()) { setPending({kind: 'provider', id: next}); return false; }
     setProvider(next);
+    setEditingKey(false);
     setNotice('');
     setFailure('');
     setConfirmRemove(false);
@@ -289,6 +293,7 @@ export const AiSettings = forwardRef<AiSettingsHandle, {token: string; focusNonc
   function discardPending() {
     const id = providerRef.current;
     if (id !== 'copilot') write(id, {apiKey: '', revealed: false});
+    setEditingKey(false);
     const action = pending;
     setPending(null);
     setNotice('');
@@ -448,6 +453,7 @@ export const AiSettings = forwardRef<AiSettingsHandle, {token: string; focusNonc
       });
       refreshMetadata(next);
       write(id, {apiKey: '', editVersion: forms.current[id].editVersion + 1, revealed: false, modelDirty: false, baseDirty: false, useSession: false});
+      setEditingKey(false);
       setSessionOffer(false);
       setNotice('API key saved');
       const action = pending;
@@ -487,6 +493,7 @@ export const AiSettings = forwardRef<AiSettingsHandle, {token: string; focusNonc
         credential: {action: 'remove'},
       });
       refreshMetadata(next);
+      setEditingKey(false);
       setConfirmRemove(false);
       setNotice('No API key saved');
     } catch (error) {
@@ -495,6 +502,24 @@ export const AiSettings = forwardRef<AiSettingsHandle, {token: string; focusNonc
       }
       setFailure(error instanceof Error ? error.message : 'The API key could not be removed.');
     } finally { setBusy(false); }
+  }
+
+  function editKey() {
+    if (!keyed) return;
+    write(keyed, {apiKey: '', revealed: false, editVersion: forms.current[keyed].editVersion + 1});
+    setEditingKey(true);
+    setConfirmRemove(false);
+    setNotice('');
+    setFailure('');
+  }
+
+  function cancelEdit() {
+    if (!keyed) return;
+    write(keyed, {apiKey: '', revealed: false, editVersion: forms.current[keyed].editVersion + 1});
+    setEditingKey(false);
+    setNotice('');
+    setFailure('');
+    setTest(current => current?.provider === providerRef.current ? null : current);
   }
 
   function onKey(value: string) {
@@ -523,8 +548,6 @@ export const AiSettings = forwardRef<AiSettingsHandle, {token: string; focusNonc
   const matches = catalogOpen && !catalog.failed ? catalog.models.filter(item => catalogMatch(item, catalog.query)) : [];
   const shown = matches.slice(0, CATALOG_RENDER_CAP);
   const hidden = matches.length - shown.length;
-  const savedDetail = saved?.keySource === 'keychain' ? ' · macOS Keychain' : '';
-
   const sheet = <Sheet className="knowledge-sheet settings-sheet" id="ai-settings" titleId={titleId} testId="ai-settings" side="settings" onPointerDown={event => event.stopPropagation()} onClose={requestClose}>
     <header className="knowledge-sheet-head">
       <div className="knowledge-sheet-heading"><h2 id={titleId}>Settings</h2></div>
@@ -570,14 +593,18 @@ export const AiSettings = forwardRef<AiSettingsHandle, {token: string; focusNonc
         /> : keyed && slice && <>
           <div className="ai-group">
             <label className="ai-field">
-              <span className="ai-field-label">{hasSavedKey && !slice.apiKey ? 'Replace key' : 'API key'}</span>
+              <span className="ai-field-label">API key</span>
               <span className="ai-key-row">
-                <input ref={keyRef} aria-label="API key" data-testid="ai-api-key" type={slice.revealed ? 'text' : 'password'} autoComplete="off" spellCheck={false} value={slice.apiKey} placeholder={hasSavedKey ? 'Leave blank to keep the saved key' : provider === 'openrouter' ? 'Paste your OpenRouter key' : 'Paste your API key'} onChange={event => onKey(event.target.value)} />
-                <button type="button" className="ai-settings-text" aria-label={slice.revealed ? 'Hide API key' : 'Show API key'} onClick={() => reveal(!slice.revealed)}>{slice.revealed ? 'Hide' : 'Show'}</button>
+                <input ref={keyRef} className={'ai-key-input' + (masked ? ' ai-key-mask' : '')} aria-label="API key" data-testid="ai-api-key" type={masked || slice.revealed ? 'text' : 'password'} readOnly={masked} autoComplete="off" spellCheck={false} value={masked ? KEY_MASK : slice.apiKey} placeholder={provider === 'openrouter' ? 'Paste your OpenRouter key' : 'Paste your API key'} onChange={event => { if (!event.currentTarget.readOnly) onKey(event.target.value); }} />
+                {masked
+                  ? <button type="button" className="ai-key-edit" aria-label="Edit API key" data-testid="ai-key-edit" onClick={editKey}><KeyEditIcon /></button>
+                  : <button type="button" className="ai-settings-text" aria-label={slice.revealed ? 'Hide API key' : 'Show API key'} onClick={() => reveal(!slice.revealed)}>{slice.revealed ? 'Hide' : 'Show'}</button>}
               </span>
             </label>
-            <p className="ai-account" data-testid="ai-has-key"><span className={'ai-dot' + (hasSavedKey ? '' : ' is-none')} aria-hidden="true" />{statusText(config, keyed)}{hasSavedKey && saved?.keySource === 'keychain' ? savedDetail : ''}</p>
+            <p className="ai-account" data-testid="ai-has-key"><span className={'ai-dot' + (hasSavedKey ? '' : ' is-none')} aria-hidden="true" />{statusText(config, keyed)}</p>
             {provider === 'openrouter' && !hasSavedKey && <p className="ai-settings-hint">Stored in macOS Keychain by TnT. After saving it is never shown again. <a href="https://openrouter.ai/keys" target="_blank" rel="noreferrer">Get a key</a></p>}
+            {hasSavedKey && saved?.keySource === 'session' && !editingKey && <p className="ai-settings-hint">Forgotten when TnT restarts.</p>}
+            {editingKey && <p className="ai-settings-hint">Cancel returns to the saved key.</p>}
           </div>
           <div className="ai-group">
             <label className="ai-field">
@@ -601,7 +628,8 @@ export const AiSettings = forwardRef<AiSettingsHandle, {token: string; focusNonc
           <div className="ai-settings-actions">
             <button type="button" className="ai-settings-text" data-testid="ai-test-connection" disabled={actionsDisabled || !canUseKey || !!urlProblem || !!typedKeyProblem} aria-busy={test?.status === 'running' || undefined} onClick={() => void runTest()}>{visibleTest?.status === 'running' ? 'Testing…' : visibleTest?.status === 'failed' ? 'Test again' : 'Test connection'}</button>
             <button type="button" className="ai-settings-text" data-testid="ai-save" disabled={busy || !canCommit} onClick={() => void save()}>{failure ? 'Retry save' : 'Save'}</button>
-            {hasSavedKey && <button type="button" className="ai-settings-danger" data-testid="ai-remove-key" disabled={busy} onClick={() => setConfirmRemove(true)}>Remove key</button>}
+            {editingKey && <button type="button" className="ai-settings-text" data-testid="ai-key-cancel" disabled={busy} onClick={cancelEdit}>Cancel</button>}
+            {hasSavedKey && !editingKey && <button type="button" className="ai-settings-danger" data-testid="ai-remove-key" disabled={busy} onClick={() => setConfirmRemove(true)}>Remove key</button>}
           </div>
         </>}
         {confirmRemove && keyed && <div className="ai-remove-confirm" role="group" aria-label={'Remove the saved ' + providerLabel(keyed) + ' key'}>
@@ -625,6 +653,10 @@ export const AiSettings = forwardRef<AiSettingsHandle, {token: string; focusNonc
   </Sheet>;
   return typeof document === 'undefined' ? sheet : createPortal(sheet, document.body);
 });
+
+function KeyEditIcon() {
+  return <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M12 20h9" /><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" /></svg>;
+}
 
 function Catalog({catalog, listId, searchRef, shown, hidden, matches, onQuery, onClose, onPick, onRetry}: {
   catalog: {failed: boolean; loading: boolean; query: string};
