@@ -18,7 +18,7 @@ export function validateMock(value: unknown): MockPlan | undefined {
   if (!value || typeof value !== 'object') throw new Error('Provide a Mockoon plan.');
   const plan = structuredClone(value) as MockPlan;
   const checked = EnvironmentSchemaNoFix.validate(plan.environment);
-  if (checked.error) throw new Error('Import a valid Mockoon 9.9 environment JSON: ' + checked.error.message);
+  if (checked.error) throw new Error('Import a valid Mockoon 9.10 environment JSON: ' + checked.error.message);
   plan.environment=checked.value;
   if (!Number.isInteger(plan.port) || plan.port < 1024 || plan.port > 65535 || plan.port === 4317) throw new Error('Choose a dedicated mock port from 1024 to 65535, separate from the workbench.');
   const backend = new URL(plan.backendUrl);
@@ -83,7 +83,7 @@ export function createMockSession(plan: MockPlan, directory: string, options?:{o
     scriptAccess:()=>({url:base,token}),
     async prepare(signal) {
       const version=JSON.parse(await readFile(resolve('node_modules/@mockoon/cli/package.json'),'utf8')).version;
-      if(version!=='9.9.0') throw new Error('Use the pinned Mockoon CLI 9.9.0 for this adapter.');
+      if(version!=='9.10.0') throw new Error('Use the pinned Mockoon CLI 9.10.0 for this adapter.');
       const file = resolve(directory, 'mock-environment.json');
       await writeFile(file, JSON.stringify(selected), {mode:0o600});
       if(options?.prepareProcess)await options.prepareProcess();
