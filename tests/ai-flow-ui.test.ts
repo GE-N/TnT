@@ -9,6 +9,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {Scenarios} from '../src/scenarios.js';
 import {restoreBlockReason} from '../src/ai-flow.js';
+import {PROMPT_CHAR_LIMIT, PROMPT_COUNTER_AT} from '../src/ai-flow-client.js';
 import {createScenarios} from '../server/scenarios.js';
 import {createRunner} from '../server/runner.js';
 import type {FlowDraft, Preview} from '../server/authoring/types.js';
@@ -16,6 +17,58 @@ import {UNDO_WINDOW_MS} from '../src/ai-versions.js';
 import type {GenerationView} from '../server/ai/store.js';
 
 const SECRET = 'sk-test-secret-value';
+
+/** The settings shortcut reads the Node/browser global navigator, not the jsdom window. */
+function stubNavigatorPlatform(platform: string, userAgent: string) {
+  const nav = globalThis.navigator;
+  const previous = {
+    platform: Object.getOwnPropertyDescriptor(nav, 'platform'),
+    userAgent: Object.getOwnPropertyDescriptor(nav, 'userAgent'),
+  };
+  Object.defineProperty(nav, 'platform', {configurable: true, get: () => platform});
+  Object.defineProperty(nav, 'userAgent', {configurable: true, get: () => userAgent});
+  return () => {
+    if (previous.platform) Object.defineProperty(nav, 'platform', previous.platform);
+    else Reflect.deleteProperty(nav, 'platform');
+    if (previous.userAgent) Object.defineProperty(nav, 'userAgent', previous.userAgent);
+    else Reflect.deleteProperty(nav, 'userAgent');
+  };
+}
+
+function assertSettingsSheet(document: Document) {
+  const sheet = document.querySelector<HTMLElement>('[data-testid="ai-settings"]');
+  assert.ok(sheet?.classList.contains('knowledge-sheet'));
+  assert.ok(sheet?.classList.contains('settings-sheet'));
+  assert.equal(sheet?.getAttribute('data-side-sheet'), 'settings');
+  assert.match(sheet?.textContent ?? '', /Settings/);
+  assert.match(sheet?.textContent ?? '', /All workspaces · this Mac only/);
+}
+
+async function expectShortcut(h: Awaited<ReturnType<typeof harness>>, label: string, modifiers: {meta?: boolean; ctrl?: boolean; composing?: boolean}, shouldOpen: boolean) {
+  assert.equal(h.document.querySelector('[data-testid="ai-settings"]'), null, label + ' starts closed');
+  const event = await act(async () => {
+    const pressed = new h.dom.window.KeyboardEvent('keydown', {
+      key: ',',
+      metaKey: !!modifiers.meta,
+      ctrlKey: !!modifiers.ctrl,
+      isComposing: !!modifiers.composing,
+      bubbles: true,
+      cancelable: true,
+    });
+    h.dom.window.dispatchEvent(pressed);
+    return pressed;
+  });
+  if (shouldOpen) {
+    await h.until(() => !!h.document.querySelector('[data-testid="ai-settings"]'), label + ' opened settings');
+    assert.equal(event.defaultPrevented, true, label + ' prevents the browser shortcut');
+    assertSettingsSheet(h.document);
+    await h.click('[data-testid="ai-settings-close"]');
+    await h.until(() => !h.document.querySelector('[data-testid="ai-settings"]'), label + ' closed');
+  } else {
+    assert.equal(h.document.querySelector('[data-testid="ai-settings"]'), null, label + ' left settings closed');
+    assert.equal(event.defaultPrevented, false, label + ' did not claim the shortcut');
+  }
+}
 
 test('AI flow authoring UI', async t => {
   await t.test('prompt, generating, and confirm yield a scenario that edits, saves, and reopens', async () => {
@@ -72,9 +125,9 @@ test('AI flow authoring UI', async t => {
         h.document.querySelector('[data-testid="ai-flow"]')?.textContent ?? '',
       ].join('\n');
       assert.doesNotMatch(shown, /Needs a target|not run yet|screens ·|tokens|Open OpenRouter account|preflight|Confirm is unavailable|assumption is acknowledged|Flow ready/);
-      const ask = h.document.querySelector<HTMLInputElement>('[aria-label="Ask for changes"]');
+      const ask = h.document.querySelector<HTMLInputElement>('[aria-label="Ask AI"]');
       assert.ok(ask);
-      assert.equal(ask.placeholder, 'Ask for changes');
+      assert.equal(ask.placeholder, 'Ask AI');
       assert.equal(ask.closest('[data-testid="ai-capsule"]'), h.document.querySelector('[data-testid="ai-capsule"]'));
       assert.equal(h.document.querySelector('[data-testid="ai-confirm"]')?.textContent, '✓ Apply');
       assert.equal(h.document.querySelector('[data-testid="ai-discard"]')?.getAttribute('aria-label'), 'Dismiss draft');
@@ -183,7 +236,7 @@ test('AI flow authoring UI', async t => {
       await act(async () => { await new Promise(resolve => setTimeout(resolve, 700)); });
       assert.equal(h.document.querySelector('[data-testid="ai-draft-chip"]'), null);
       assert.equal(h.status(), 'prompting');
-      assert.equal((h.document.querySelector('[aria-label="Describe a flow"]') as HTMLTextAreaElement).value, 'Pay the electric bill');
+      assert.equal((h.document.querySelector('[aria-label="Ask AI"]') as HTMLTextAreaElement).value, 'Pay the electric bill');
       assert.equal(h.ai.generations, 1);
       assert.equal(h.ai.cancels, 1);
     } finally { await h.cleanup(); }
@@ -197,7 +250,7 @@ test('AI flow authoring UI', async t => {
       await h.click('[aria-label="New scenario"]');
       await h.until(() => !!h.document.querySelector('[aria-label="Run scenario"]'), 'runnable scenario');
       await h.click('[aria-label="Run scenario"]');
-      await h.until(() => h.document.querySelector('.result-tag')?.textContent === 'running', 'running');
+      await h.until(() => h.document.querySelector('[data-testid="results-pill"]')?.getAttribute('data-status') === 'running', 'running');
       await h.generate('Pay the electric bill');
       await h.until(() => /run is active/.test(h.reason()), 'run block');
       assert.equal(h.document.querySelector('[data-testid="ai-confirm"]')?.getAttribute('aria-disabled'), 'true');
@@ -212,16 +265,103 @@ test('AI flow authoring UI', async t => {
     try {
       await h.render();
       await h.openSettings();
-      await h.until(() => h.document.querySelector('[data-testid="ai-has-key"]')?.textContent?.startsWith('API key saved') === true, 'has key');
+      await h.until(() => h.document.querySelector('[data-testid="ai-has-key"]')?.textContent?.includes('Saved in Keychain') === true, 'has key');
       const key = h.document.querySelector('[data-testid="ai-api-key"]') as HTMLInputElement;
-      assert.equal(key.value, '');
-      assert.equal(key.type, 'password');
+      assert.equal(key.value, '••••••••');
+      assert.equal(key.readOnly, true);
+      assert.equal(key.type, 'text');
+      assert.ok(h.document.querySelector('[data-testid="ai-key-edit"] svg'));
+      assert.equal(h.document.querySelector('[aria-label="Edit API key"]')?.tagName, 'BUTTON');
       assert.equal(h.document.body.innerHTML.includes(SECRET), false);
       const settings = h.document.querySelector('[data-testid="ai-settings"]')?.textContent ?? '';
       assert.match(settings, /OpenRouter/);
       assert.match(settings, /OpenAI-compatible/);
+      assert.match(settings, /GitHub Copilot/);
+      assert.equal(h.document.querySelector('.ai-settings-sheet'), null);
       assert.doesNotMatch(h.document.body.textContent ?? '', /ollama|lm studio/i);
+      const focusRule = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');
+      assert.match(focusRule, /\.ai-settings \.ai-key-row input\.ai-key-input:focus[^{]*\{[^}]*background:transparent/);
+      assert.match(focusRule, /\.ai-settings \.ai-key-row input\.ai-key-input:focus[^{]*\{[^}]*outline:none/);
+      assert.match(focusRule, /\.ai-settings \.ai-key-row input\.ai-key-input:focus[^{]*\{[^}]*box-shadow:none/);
     } finally { await h.cleanup(); }
+  });
+
+  await t.test('saving a key shows the mask, edit opens an empty field, and cancel keeps the stored key', async () => {
+    const h = await harness('ready', {unconfigured: true});
+    try {
+      await h.render();
+      await h.openSettings();
+      await h.until(() => /No API key saved/.test(h.document.querySelector('[data-testid="ai-has-key"]')?.textContent ?? ''), 'empty key');
+      const field = () => h.document.querySelector('[data-testid="ai-api-key"]') as HTMLInputElement;
+      assert.equal(field().readOnly, false);
+      assert.equal(field().value, '');
+      assert.equal(h.document.querySelector('[data-testid="ai-key-edit"]'), null);
+      await h.fill('Model', 'vendor/model');
+      await h.fill('API key', 'sk-mask-me');
+      await h.click('[data-testid="ai-save"]');
+      await h.until(() => /Saved in Keychain/.test(h.document.querySelector('[data-testid="ai-has-key"]')?.textContent ?? ''), 'saved mask');
+      assert.equal(field().value, '••••••••');
+      assert.equal(field().readOnly, true);
+      assert.equal(h.document.body.innerHTML.includes('sk-mask-me'), false);
+      assert.equal((h.ai.puts.at(-1) as {credential?: {action?: string}}).credential?.action, 'replace');
+      const puts = h.ai.puts.length;
+      await h.click('[data-testid="ai-key-edit"]');
+      assert.equal(field().readOnly, false);
+      assert.equal(field().value, '');
+      assert.ok(h.document.querySelector('[data-testid="ai-key-cancel"]'));
+      assert.equal(h.document.querySelector('[data-testid="ai-key-edit"]'), null);
+      await h.fill('API key', 'sk-discarded');
+      await h.click('[data-testid="ai-key-cancel"]');
+      assert.equal(field().value, '••••••••');
+      assert.equal(field().readOnly, true);
+      assert.equal(h.ai.puts.length, puts);
+      assert.equal(h.document.body.innerHTML.includes('sk-discarded'), false);
+      assert.match(h.document.querySelector('[data-testid="ai-has-key"]')?.textContent ?? '', /Saved in Keychain/);
+    } finally { await h.cleanup(); }
+  });
+
+  await t.test('remove asks before clearing a saved key', async () => {
+    const h = await harness('ready');
+    try {
+      await h.render();
+      await h.openSettings();
+      await h.until(() => /Saved in Keychain/.test(h.document.querySelector('[data-testid="ai-has-key"]')?.textContent ?? ''), 'saved');
+      await h.click('[data-testid="ai-remove-key"]');
+      const confirm = h.document.querySelector('[data-testid="ai-remove-confirm"]');
+      assert.match(confirm?.parentElement?.textContent ?? '', /Remove the saved OpenRouter key/);
+      await h.clickText('Keep key');
+      assert.equal(h.document.querySelector('[data-testid="ai-remove-confirm"]'), null);
+      assert.equal((h.document.querySelector('[data-testid="ai-api-key"]') as HTMLInputElement).value, '••••••••');
+      assert.equal(h.ai.puts.length, 0);
+      await h.click('[data-testid="ai-remove-key"]');
+      await h.click('[data-testid="ai-remove-confirm"]');
+      await h.until(() => /No API key saved/.test(h.document.querySelector('[data-testid="ai-has-key"]')?.textContent ?? ''), 'key removed');
+      const field = h.document.querySelector('[data-testid="ai-api-key"]') as HTMLInputElement;
+      assert.equal(field.readOnly, false);
+      assert.equal(field.value, '');
+      assert.equal(h.document.querySelector('[data-testid="ai-key-edit"]'), null);
+      assert.equal((h.ai.puts.at(-1) as {credential?: {action?: string}}).credential?.action, 'remove');
+    } finally { await h.cleanup(); }
+  });
+
+  await t.test('the masked hint follows session and dev env storage', async () => {
+    const session = await harness('ready', {keySource: 'session'});
+    try {
+      await session.render();
+      await session.openSettings();
+      await session.until(() => /Session only/.test(session.document.querySelector('[data-testid="ai-has-key"]')?.textContent ?? ''), 'session hint');
+      assert.match(session.document.body.textContent ?? '', /Forgotten when TnT restarts/);
+      assert.equal((session.document.querySelector('[data-testid="ai-api-key"]') as HTMLInputElement).value, '••••••••');
+    } finally { await session.cleanup(); }
+
+    const env = await harness('ready', {keySource: 'env'});
+    try {
+      await env.render();
+      await env.openSettings();
+      await env.until(() => /TNT_AI_API_KEY/.test(env.document.querySelector('[data-testid="ai-has-key"]')?.textContent ?? ''), 'env hint');
+      assert.equal((env.document.querySelector('[data-testid="ai-api-key"]') as HTMLInputElement).readOnly, true);
+      assert.equal(env.document.body.innerHTML.includes(SECRET), false);
+    } finally { await env.cleanup(); }
   });
 
   await t.test('a failed save does not start a generation', async () => {
@@ -244,6 +384,7 @@ test('AI flow authoring UI', async t => {
       await h.render();
       await h.openSettings();
       await h.until(() => !!h.document.querySelector('[data-testid="ai-api-key"]'), 'key field');
+      await editSavedKey(h);
       await h.fill('API key', 'sk-typed-key');
       h.ai.holdNextTest();
       await h.click('[data-testid="ai-test-connection"]');
@@ -273,6 +414,7 @@ test('AI flow authoring UI', async t => {
       assert.equal((h.ai.puts[0] as {credential?: {action?: string; apiKey?: string}}).credential?.action, 'keep');
       assert.equal(JSON.stringify(h.ai.puts[0]).includes('apiKey'), false);
       h.ai.failNextPut();
+      await editSavedKey(h);
       await h.fill('API key', 'sk-keep-me');
       await h.click('[data-testid="ai-save"]');
       await h.until(() => !!h.document.querySelector('[data-testid="ai-save-error"]'), 'save failed');
@@ -316,14 +458,12 @@ test('AI flow authoring UI', async t => {
       assert.equal(h.document.querySelector('[data-testid="ai-request-model"]'), null);
       assert.equal(h.document.querySelector('[aria-label="Model for the next request"]'), null);
       assert.doesNotMatch(h.document.body.textContent ?? '', /Model for the next request|Applies to the next request/);
-      await h.until(() => /OpenRouter · vendor\/model/.test(h.document.querySelector('[data-testid="ai-provider-chip"]')?.textContent ?? ''), 'saved model line');
-      await h.click('[data-testid="ai-provider-chip"]');
-      await h.until(() => !!h.document.querySelector('[data-testid="ai-settings"]'), 'settings from the model line');
-      assert.equal(h.document.querySelector('.workspace-advanced [data-testid="ai-settings"]'), null);
-      await h.click('[data-testid="ai-settings-close"]');
-      await h.until(() => !h.document.querySelector('[data-testid="ai-settings"]'), 'settings closed');
-      await h.fill('Describe a flow', 'Pay the electric bill');
-      await h.click('[data-testid="ai-generate"]');
+      assert.equal(h.document.querySelector('.ai-panel'), null);
+      assert.equal(h.document.querySelector('[data-testid="ai-provider-chip"]'), null);
+      assert.equal(h.document.querySelector('.ai-draft-heading'), null);
+      await h.fill('Ask AI', 'Pay the electric bill');
+      assert.equal(h.document.querySelector('.ai-panel'), null);
+      await h.click('[aria-label="Send"]');
       await h.until(() => !!h.document.querySelector('[data-testid="ai-disclosure-continue"]') || h.status() === 'generating', 'disclosure or start');
       if (h.document.querySelector('[data-testid="ai-disclosure-continue"]')) await h.click('[data-testid="ai-disclosure-continue"]');
       await h.until(() => h.ai.generations === 1, 'generation started');
@@ -349,14 +489,15 @@ test('AI flow authoring UI', async t => {
       const opener = h.document.querySelector<HTMLTextAreaElement>('[data-testid="ai-flow-field"]');
       assert.ok(opener);
       await act(async () => { opener.focus(); });
-      const chip = h.document.querySelector<HTMLButtonElement>('[data-testid="ai-provider-chip"]');
-      assert.ok(chip);
-      await h.click('[data-testid="ai-provider-chip"]');
+      assert.equal(h.document.querySelector('.ai-panel'), null);
+      assert.equal(h.document.querySelector('[data-testid="ai-provider-chip"]'), null);
+      await h.openSettings();
       await h.until(() => !!h.document.querySelector('[data-testid="ai-settings"]'), 'settings');
       const sheet = h.document.querySelector('[data-testid="ai-settings"]');
       assert.ok(sheet);
       assert.doesNotMatch(sheet.textContent ?? '', /Show legacy canvas controls|Scenarios over shared screens/);
       assert.equal(h.document.activeElement, h.document.querySelector('[data-testid="ai-api-key"]'));
+      await editSavedKey(h);
       await h.fill('API key', 'sk-unsaved');
       await h.click('[data-testid="ai-settings-close"]');
       assert.ok(h.document.querySelector('[data-testid="ai-unsaved-guard"]'));
@@ -368,47 +509,43 @@ test('AI flow authoring UI', async t => {
       assert.ok(h.document.querySelector('[data-testid="ai-settings"]'));
       await h.click('[data-testid="ai-discard-key"]');
       await h.until(() => !h.document.querySelector('[data-testid="ai-settings"]'), 'discard closed settings');
-      assert.equal(h.document.activeElement, chip);
-      await h.click('[data-testid="ai-provider-chip"]');
+      assert.equal(h.document.activeElement, opener);
+      await h.openSettings();
       await h.until(() => h.document.activeElement === h.document.querySelector('[data-testid="ai-api-key"]'), 'key focused again');
       await act(async () => { h.document.querySelector('[data-testid="ai-settings"]')!.dispatchEvent(new h.dom.window.KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true})); });
       await h.until(() => !h.document.querySelector('[data-testid="ai-settings"]'), 'escape closed settings');
-      assert.equal(h.document.activeElement, chip);
+      assert.equal(h.document.activeElement, opener);
     } finally { await h.cleanup(); }
   });
 
-  await t.test('provider choices are visible radios and an unsaved key blocks the switch', async () => {
+  await t.test('provider choices are a dropdown and an unsaved key blocks the switch', async () => {
     const h = await harness('ready');
     try {
       await h.render();
       await h.openSettings();
-      await h.until(() => /API key saved/.test(h.document.querySelector('[data-testid="ai-has-key"]')?.textContent ?? ''), 'settings loaded');
-      const radios = [...h.document.querySelectorAll<HTMLInputElement>('#ai-settings input[type="radio"]')];
-      assert.deepEqual(radios.map(radio => radio.name), ['ai-provider', 'ai-provider']);
-      assert.deepEqual(radios.map(radio => radio.value), ['openrouter', 'openai-compatible']);
-      for (const radio of radios) {
-        assert.equal(radio.hidden, false);
-        assert.doesNotMatch(radio.getAttribute('style') ?? '', /display:\s*none|opacity:\s*0/);
-      }
-      const rule = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8').match(/\.ai-settings \.ai-provider-option input\[type="radio"\]\{([^}]*)\}/)?.[1] ?? '';
-      assert.match(rule, /appearance:auto/);
-      assert.match(rule, /opacity:1/);
-      assert.doesNotMatch(rule, /display:\s*none|opacity:\s*0/);
-      await h.click('#ai-settings input[value="openai-compatible"]');
-      await h.until(() => (h.document.querySelector('#ai-settings input[value="openai-compatible"]') as HTMLInputElement).checked, 'radio selects openai-compatible');
+      await h.until(() => /Saved in Keychain/.test(h.document.querySelector('[data-testid="ai-has-key"]')?.textContent ?? ''), 'settings loaded');
+      const select = h.document.querySelector<HTMLSelectElement>('[data-testid="ai-provider"]');
+      assert.ok(select);
+      assert.equal(select.tagName, 'SELECT');
+      assert.deepEqual([...select.options].map(option => option.value), ['openrouter', 'openai-compatible', 'copilot']);
+      assert.deepEqual([...select.options].map(option => option.text), ['OpenRouter', 'OpenAI-compatible', 'GitHub Copilot']);
+      assert.equal(h.document.querySelector('#ai-settings input[type="radio"]'), null);
+      const rule = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');
+      assert.match(rule, /\.ai-provider-select\{[^}]*appearance:none/);
+      assert.doesNotMatch(rule, /\.ai-settings-sheet\{[^}]*left:24px/);
+      await chooseProvider(h, 'openai-compatible');
+      await h.until(() => (h.document.querySelector('[data-testid="ai-provider"]') as HTMLSelectElement).value === 'openai-compatible', 'dropdown selects openai-compatible');
       assert.ok(h.document.querySelector('[aria-label="Base URL"]'));
-      await act(async () => { h.document.querySelector('#ai-settings input[value="openai-compatible"]')!.dispatchEvent(new h.dom.window.KeyboardEvent('keydown', {key: 'ArrowLeft', bubbles: true, cancelable: true})); });
-      await h.until(() => (h.document.querySelector('#ai-settings input[value="openrouter"]') as HTMLInputElement).checked, 'arrow selects openrouter');
+      await chooseProvider(h, 'openrouter');
+      await h.until(() => (h.document.querySelector('[data-testid="ai-provider"]') as HTMLSelectElement).value === 'openrouter', 'dropdown selects openrouter');
       assert.equal(h.document.querySelector('[aria-label="Base URL"]'), null);
+      await editSavedKey(h);
       await h.fill('API key', 'sk-unsaved-provider');
-      await h.click('#ai-settings input[value="openai-compatible"]');
+      await chooseProvider(h, 'openai-compatible');
       assert.ok(h.document.querySelector('[data-testid="ai-unsaved-guard"]'));
-      assert.equal((h.document.querySelector('#ai-settings input[value="openrouter"]') as HTMLInputElement).checked, true);
-      await act(async () => { h.document.querySelector('#ai-settings [role="radiogroup"]')!.dispatchEvent(new h.dom.window.KeyboardEvent('keydown', {key: 'ArrowRight', bubbles: true, cancelable: true})); });
-      assert.equal((h.document.querySelector('#ai-settings input[value="openrouter"]') as HTMLInputElement).checked, true);
-      assert.ok(h.document.querySelector('[data-testid="ai-unsaved-guard"]'));
+      assert.equal((h.document.querySelector('[data-testid="ai-provider"]') as HTMLSelectElement).value, 'openrouter');
       await h.click('[data-testid="ai-discard-key"]');
-      await h.until(() => (h.document.querySelector('#ai-settings input[value="openai-compatible"]') as HTMLInputElement).checked, 'discard switches provider');
+      await h.until(() => (h.document.querySelector('[data-testid="ai-provider"]') as HTMLSelectElement).value === 'openai-compatible', 'discard switches provider');
     } finally { await h.cleanup(); }
   });
 
@@ -471,9 +608,9 @@ test('AI flow authoring UI', async t => {
       await h.until(() => h.document.querySelector('[data-testid="ai-draft-chip"]')?.textContent === '✦ Draft', 'overlay');
       assert.doesNotMatch(h.document.body.textContent ?? '', /Flow ready\. Use this flow\?/);
       assert.equal(h.document.querySelector('[data-testid="ai-confirm"]')?.textContent, '✓ Apply');
-      assert.ok(h.document.querySelector('[aria-label="Ask for changes"]'));
+      assert.ok(h.document.querySelector('[aria-label="Ask AI"]'));
       assert.equal(h.document.querySelector('[data-testid="ai-discard"]')?.getAttribute('aria-label'), 'Dismiss draft');
-      assert.equal(h.document.querySelector('[aria-label="Describe a flow"]'), null);
+      assert.equal(h.document.querySelector('[data-testid="ai-flow-field"]'), null);
     } finally { await h.cleanup(); }
   });
 
@@ -486,7 +623,7 @@ test('AI flow authoring UI', async t => {
       await h.until(() => !!h.document.querySelector('[data-testid="ai-composer-issues"]'), 'issues stay visible');
       assert.equal(h.status(), 'failed');
       assert.equal(h.document.querySelector('[data-testid="ai-draft-chip"]'), null);
-      assert.equal((h.document.querySelector('[aria-label="Describe a flow"]') as HTMLTextAreaElement).value, prompt);
+      assert.equal((h.document.querySelector('[aria-label="Ask AI"]') as HTMLTextAreaElement).value, prompt);
       const issues = h.document.querySelector('[data-testid="ai-composer-issues"]')?.textContent ?? '';
       assert.match(issues, /must have required property 'setup'/);
       assert.match(issues, /must have required property 'key'/);
@@ -503,14 +640,14 @@ test('AI flow authoring UI', async t => {
       await h.until(() => !!h.document.querySelector('[data-testid="ai-composer-issues"]'), 'authoring issues');
       assert.equal(h.status(), 'failed');
       assert.equal(h.document.querySelector('[data-testid="ai-draft-chip"]'), null);
-      assert.equal((h.document.querySelector('[aria-label="Describe a flow"]') as HTMLTextAreaElement).value, prompt);
+      assert.equal((h.document.querySelector('[aria-label="Ask AI"]') as HTMLTextAreaElement).value, prompt);
       assert.match(h.document.querySelector('[data-testid="ai-composer-issues"]')?.textContent ?? '', /swipe/);
       assert.match(h.document.body.textContent ?? '', /Couldn.t build a flow/);
       assert.ok(h.document.querySelector('[data-testid="ai-refine"]'));
       const failedJobId = await h.untilJobId();
       await h.click('[data-testid="ai-refine"]');
-      await h.fill('Describe a flow', 'Use a tap instead of swipe');
-      await h.click('[data-testid="ai-generate"]');
+      await h.fill('Ask AI', 'Use a tap instead of swipe');
+      await h.click('[aria-label="Send"]');
       await h.until(() => h.ai.generationBodies.length >= 2, 'refine sent');
       const sent = h.ai.generationBodies[1] as {previousJobId?: string};
       assert.equal(sent.previousJobId, failedJobId);
@@ -528,11 +665,15 @@ test('AI flow authoring UI', async t => {
       await h.fill('Model', 'vendor/model');
       await h.fill('API key', 'sk-fresh-key');
       await h.click('[data-testid="ai-save"]');
-      await h.until(() => /API key saved/.test(h.document.querySelector('[data-testid="ai-has-key"]')?.textContent ?? ''), 'key saved');
+      await h.until(() => /Saved in Keychain/.test(h.document.querySelector('[data-testid="ai-has-key"]')?.textContent ?? ''), 'key saved');
+      const savedField = h.document.querySelector('[data-testid="ai-api-key"]') as HTMLInputElement;
+      assert.equal(savedField.value, '••••••••');
+      assert.equal(savedField.readOnly, true);
+      assert.equal(h.document.body.innerHTML.includes('sk-fresh-key'), false);
       await h.click('[data-testid="ai-settings-close"]');
-      await h.until(() => !!h.document.querySelector('[data-testid="ai-generate"]'), 'generate enabled');
-      await h.fill('Describe a flow', 'Pay the electric bill');
-      await h.click('[data-testid="ai-generate"]');
+      await h.until(() => !h.document.querySelector('[data-testid="ai-settings"]'), 'settings closed');
+      await h.fill('Ask AI', 'Pay the electric bill');
+      await h.click('[aria-label="Send"]');
       await h.until(() => !!h.document.querySelector('[data-testid="ai-disclosure-continue"]') || h.ai.generations === 1, 'disclosure or start');
       if (h.document.querySelector('[data-testid="ai-disclosure-continue"]')) await h.click('[data-testid="ai-disclosure-continue"]');
       await h.until(() => h.ai.generations === 1, 'generation started');
@@ -564,10 +705,10 @@ test('AI flow authoring UI', async t => {
       await h.until(() => !!h.document.querySelector('[data-testid="ai-draft-chip"]'), 'overlay');
       const origin = h.workspaceId;
       const previousJobId = await h.untilJobId();
-      await h.fill('Ask for changes', 'Add a receipt');
+      await h.fill('Ask AI', 'Add a receipt');
       h.ai.holdNextJob();
       await act(async () => {
-        const field = h.document.querySelector<HTMLInputElement>('[aria-label="Ask for changes"]');
+        const field = h.document.querySelector<HTMLInputElement>('[aria-label="Ask AI"]');
         assert.ok(field);
         field.dispatchEvent(new h.dom.window.KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
       });
@@ -660,7 +801,7 @@ test('AI flow authoring UI', async t => {
       }
       const capsule = h.document.querySelector<HTMLElement>('[data-testid="ai-capsule"]')!;
       assert.ok(capsule);
-      const ask = h.document.querySelector<HTMLElement>('[aria-label="Ask for changes"]');
+      const ask = h.document.querySelector<HTMLElement>('[aria-label="Ask AI"]');
       assert.ok(ask);
       assert.equal(ask.closest('[data-testid="ai-capsule"]'), capsule);
       for (const id of ['ai-confirm', 'ai-discard']) {
@@ -849,11 +990,11 @@ test('AI flow authoring UI', async t => {
     try {
       await h.render();
       await h.generate('Pay a bill that needs a title');
-      await h.until(() => h.status() === 'needsInfo' && !!h.document.querySelector('[aria-label="Ask for changes"]'), 'reply field');
+      await h.until(() => h.status() === 'needsInfo' && !!h.document.querySelector('[aria-label="Ask AI"]'), 'reply field');
       const jobId = await h.untilJobId();
-      await h.fill('Ask for changes', 'Start screen');
+      await h.fill('Ask AI', 'Start screen');
       await act(async () => {
-        const field = h.document.querySelector<HTMLInputElement>('[aria-label="Ask for changes"]');
+        const field = h.document.querySelector<HTMLInputElement>('[aria-label="Ask AI"]');
         assert.ok(field);
         field.dispatchEvent(new h.dom.window.KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
       });
@@ -892,9 +1033,9 @@ test('AI flow authoring UI', async t => {
       await held.generate('Pay the electric bill');
       await held.until(() => held.document.querySelector('[data-draft-screen="home"]') !== null, 'original draft');
       held.ai.holdNextJob();
-      await held.fill('Ask for changes', 'Rename the last screen');
+      await held.fill('Ask AI', 'Rename the last screen');
       await act(async () => {
-        held.document.querySelector<HTMLInputElement>('[aria-label="Ask for changes"]')!.dispatchEvent(new held.dom.window.KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
+        held.document.querySelector<HTMLInputElement>('[aria-label="Ask AI"]')!.dispatchEvent(new held.dom.window.KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
       });
       await held.until(() => held.status() === 'generating', 'refining');
       assert.equal(held.document.querySelector('[data-testid="ai-draft-chip"]')?.textContent, '✦ Draft');
@@ -917,9 +1058,9 @@ test('AI flow authoring UI', async t => {
       await failed.generate('Pay the electric bill');
       await failed.until(() => !!failed.document.querySelector('[data-draft-screen="home"]'), 'draft before failed refine');
       failed.ai.rejectNextGeneration();
-      await failed.fill('Ask for changes', 'Add a receipt');
+      await failed.fill('Ask AI', 'Add a receipt');
       await act(async () => {
-        failed.document.querySelector<HTMLInputElement>('[aria-label="Ask for changes"]')!.dispatchEvent(new failed.dom.window.KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
+        failed.document.querySelector<HTMLInputElement>('[aria-label="Ask AI"]')!.dispatchEvent(new failed.dom.window.KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
       });
       await failed.until(() => !!failed.document.querySelector('[data-testid="ai-capsule-error"]'), 'capsule error');
       assert.match(failed.document.querySelector('[data-testid="ai-capsule-error"]')?.textContent ?? '', /Settings changed/);
@@ -933,9 +1074,9 @@ test('AI flow authoring UI', async t => {
       await cancelled.generate('Pay the electric bill');
       await cancelled.until(() => !!cancelled.document.querySelector('[data-draft-screen="home"]'), 'draft before cancelled refine');
       cancelled.ai.holdNextJob();
-      await cancelled.fill('Ask for changes', 'Rename the last screen');
+      await cancelled.fill('Ask AI', 'Rename the last screen');
       await act(async () => {
-        cancelled.document.querySelector<HTMLInputElement>('[aria-label="Ask for changes"]')!.dispatchEvent(new cancelled.dom.window.KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
+        cancelled.document.querySelector<HTMLInputElement>('[aria-label="Ask AI"]')!.dispatchEvent(new cancelled.dom.window.KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
       });
       await cancelled.until(() => cancelled.status() === 'generating', 'refining before cancel');
       await cancelled.click('[data-testid="ai-cancel"]');
@@ -998,8 +1139,8 @@ test('AI flow authoring UI', async t => {
       await h.render();
       const field = h.document.querySelector<HTMLTextAreaElement>('[data-testid="ai-flow-field"]');
       assert.ok(field);
-      assert.equal(field.getAttribute('aria-label'), 'Describe a flow');
-      assert.equal(field.placeholder, '✦ Describe a flow');
+      assert.equal(field.getAttribute('aria-label'), 'Ask AI');
+      assert.equal(field.placeholder, 'Ask AI');
       assert.equal(h.document.querySelector('.ai-panel'), null);
       assert.equal(h.document.querySelector('[data-testid="ai-flow-button"]'), null);
       assert.equal(h.document.querySelector('[data-testid="ai-flow-choice"]'), null);
@@ -1016,12 +1157,13 @@ test('AI flow authoring UI', async t => {
         assert.match(body, /border-bottom:\s*0/);
         assert.match(body, /text-decoration:\s*none/);
       }
-      assert.ok(inputRules.some(([, selector, body]) => selector.includes(':focus') && body.includes('box-shadow:0 0 0 2px')), 'capsule focus ring');
+      assert.ok(inputRules.every(([, , body]) => /background:\s*transparent/.test(body) && /box-shadow:\s*none/.test(body) && /outline:\s*none/.test(body) && /border-radius:\s*0/.test(body)), 'text sits in the pill with no inner box');
+      assert.equal(inputRules.some(([, , body]) => /rgba\(10,132,255/.test(body) || /box-shadow:\s*0 0 0/.test(body)), false);
       await act(async () => { field.focus(); });
-      const panel = h.document.querySelector('.ai-panel');
-      assert.ok(panel);
-      assert.equal((field.compareDocumentPosition(panel) & h.dom.window.Node.DOCUMENT_POSITION_PRECEDING) !== 0, true);
-      await h.fill('Describe a flow', 'Pay the electric bill');
+      assert.equal(h.document.querySelector('.ai-panel'), null);
+      await h.fill('Ask AI', 'Pay the electric bill');
+      assert.equal(h.document.querySelector('.ai-panel'), null);
+      assert.equal(h.document.querySelector('[aria-label="Send"]')?.getAttribute('title'), 'Send (Enter) · Shift+Enter for a new line');
       await act(async () => { field.dispatchEvent(new h.dom.window.KeyboardEvent('keydown', {key: 'Enter', shiftKey: true, bubbles: true, cancelable: true})); });
       assert.equal(h.ai.generations, 0);
       assert.equal(field.value, 'Pay the electric bill');
@@ -1045,8 +1187,8 @@ test('AI flow authoring UI', async t => {
       assert.equal(h.document.querySelector('[data-testid="ai-flow-choice-replace"]'), null);
       assert.doesNotMatch(h.document.body.textContent ?? '', /Replace this flow/);
       assert.equal((h.ai.applyBodies.at(-1) as {replaceScenarioId?: string}).replaceScenarioId, undefined);
-      await h.fill('Ask for changes', 'Send a receipt');
-      const ask = h.document.querySelector('[aria-label="Ask for changes"]');
+      await h.fill('Ask AI', 'Send a receipt');
+      const ask = h.document.querySelector('[aria-label="Ask AI"]');
       assert.ok(ask);
       await act(async () => { ask.dispatchEvent(new h.dom.window.KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true})); });
       await h.until(() => h.ai.generations === 2, 'second flow generated');
@@ -1080,7 +1222,7 @@ test('AI flow authoring UI', async t => {
       await h.click('[data-testid="ai-confirm"]');
       await h.until(() => !!h.document.querySelector('[data-testid="ai-undo"]'), 'undo during the window');
       const capsule = h.document.querySelector('[data-testid="ai-capsule"]');
-      assert.equal(h.document.querySelector<HTMLInputElement>('[aria-label="Ask for changes"]')?.placeholder, 'Ask for changes');
+      assert.equal(h.document.querySelector<HTMLInputElement>('[aria-label="Ask AI"]')?.placeholder, 'Ask AI');
       assert.match(capsule?.textContent ?? '', /↶ Undo/);
       assert.equal(h.document.querySelector('[data-testid="ai-versions"]'), null);
       assert.doesNotMatch(capsule?.textContent ?? '', /Versions/);
@@ -1265,8 +1407,8 @@ test('AI flow authoring UI', async t => {
       await h.until(() => h.confirmEnabled(), 'confirm');
       await h.click('[data-testid="ai-confirm"]');
       await h.until(async () => (await readVersions(h))?.current !== undefined, 'version stored');
-      await h.fill('Ask for changes', 'Send a receipt');
-      const ask = h.document.querySelector('[aria-label="Ask for changes"]');
+      await h.fill('Ask AI', 'Send a receipt');
+      const ask = h.document.querySelector('[aria-label="Ask AI"]');
       assert.ok(ask);
       await act(async () => { ask.dispatchEvent(new h.dom.window.KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true})); });
       await h.until(() => !!h.document.querySelector('[data-testid="ai-discard"]'), 'pending draft');
@@ -1474,8 +1616,8 @@ test('AI flow authoring UI', async t => {
       await h.until(() => !!h.document.querySelector('[data-testid="ai-version-restore"]'), 'restore');
       assert.equal(h.document.querySelector('[data-testid="ai-version-restore"]')?.getAttribute('aria-disabled'), null);
       assert.match(h.document.querySelector('.ai-versions-hint')?.textContent ?? '', /Restore checkpoints Now first/);
-      await h.fill('Ask for changes', 'Send a receipt');
-      const ask = h.document.querySelector('[aria-label="Ask for changes"]');
+      await h.fill('Ask AI', 'Send a receipt');
+      const ask = h.document.querySelector('[aria-label="Ask AI"]');
       assert.ok(ask);
       await act(async () => { ask.dispatchEvent(new h.dom.window.KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true})); });
       for (let attempt = 0; attempt < 20; attempt++) {
@@ -1498,7 +1640,7 @@ test('AI flow authoring UI', async t => {
       await h.until(() => h.status() === 'idle', 'dismissed');
       await openScenarioPanel(h.document, act);
       await h.click('[aria-label="Run scenario"]');
-      await h.until(() => h.document.querySelector('.result-tag')?.textContent === 'running', 'running');
+      await h.until(() => h.document.querySelector('[data-testid="results-pill"]')?.getAttribute('data-status') === 'running', 'running');
       if (!h.document.querySelector('[data-testid="ai-versions-sheet"]')) await h.click('[data-testid="ai-versions"]');
       if (!h.document.querySelector('[data-testid="ai-version-restore"]')) {
         await act(async () => { h.document.querySelector('[data-testid="ai-versions-sheet"]')?.dispatchEvent(new h.dom.window.KeyboardEvent('keydown', {key: 'ArrowDown', bubbles: true, cancelable: true})); });
@@ -1539,8 +1681,8 @@ test('AI flow authoring UI', async t => {
       await h.click('[data-testid="ai-confirm"]');
       await h.until(() => !!h.document.querySelector('[data-testid="ai-undo"]'), 'applied');
       await h.until(async () => (await readVersions(h))?.current !== undefined, 'history');
-      await h.fill('Ask for changes', 'Send a receipt');
-      const ask = h.document.querySelector('[aria-label="Ask for changes"]');
+      await h.fill('Ask AI', 'Send a receipt');
+      const ask = h.document.querySelector('[aria-label="Ask AI"]');
       assert.ok(ask);
       await act(async () => { ask.dispatchEvent(new h.dom.window.KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true})); });
       for (let attempt = 0; attempt < 20; attempt++) {
@@ -1620,7 +1762,7 @@ test('AI flow authoring UI', async t => {
         canvas: {screens: [], edges: [], paths: []}, scenarios: [], expectedRevision: saved.metadata?.revision ?? 0,
       });
       await h.remount();
-      await h.until(() => h.status() === 'idle' || !!h.document.querySelector('[data-testid="ai-flow-field"]') || !!h.document.querySelector('[aria-label="Ask for changes"]'), 'reloaded');
+      await h.until(() => h.status() === 'idle' || !!h.document.querySelector('[data-testid="ai-flow-field"]') || !!h.document.querySelector('[aria-label="Ask AI"]'), 'reloaded');
       await act(async () => { await new Promise(resolve => setTimeout(resolve, 500)); });
       const mark = h.ai.previewBodies.length;
       await describeAndApply(h, 'Send a receipt');
@@ -1632,6 +1774,279 @@ test('AI flow authoring UI', async t => {
       assert.equal(later.every(body => body.replaceScenarioId === undefined), true);
       const created = next.scenarios?.[0]?.id;
       await h.until(async () => (await readVersions(h))?.current === created, 'current follows the new scenario');
+    } finally { await h.cleanup(); }
+  });
+
+  await t.test('the Ask AI field shows a spark and an icon-only send arrow', async () => {
+    const h = await harness('ready');
+    try {
+      await h.render();
+      const field = h.document.querySelector<HTMLTextAreaElement>('[data-testid="ai-flow-field"]');
+      assert.ok(field);
+      assert.equal(field.getAttribute('aria-label'), 'Ask AI');
+      assert.equal(field.placeholder, 'Ask AI');
+      assert.equal(field.placeholder.includes('✦'), false);
+      assert.equal(h.document.querySelector('[aria-label="Send"]'), null);
+      const spark = h.document.querySelector('.ai-flow-field .ai-spark');
+      assert.equal(spark?.getAttribute('aria-hidden'), 'true');
+      assert.equal(spark?.getAttribute('width'), '20');
+      const paths = [...(spark?.querySelectorAll('path') ?? [])].map(path => path.getAttribute('d'));
+      assert.deepEqual(paths, [
+        'M12 3.2l1.15 4.05L17.2 8.4l-4.05 1.15L12 13.6l-1.15-4.05L6.8 8.4l4.05-1.15L12 3.2z',
+        'M18 14.2l.55 1.85L20.4 16.6l-1.85.55L18 19l-.55-1.85L15.6 16.6l1.85-.55L18 14.2z',
+      ]);
+      const css = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');
+      assert.match(css, /\.ai-flow-field:not\(\.ai-capsule-wrap\) \.ai-spark\{[^}]*color:#0a63d1/);
+      assert.match(css, /@keyframes ai-spark-breathe\{0%,100%\{transform:scale\(1\);opacity:\.6;color:#0a63d1;filter:drop-shadow\(0 0 0 rgba\(124,92,255,0\)\)\}50%\{transform:scale\(1\.15\);opacity:1;color:#7c5cff;filter:drop-shadow\(0 0 5px rgba\(124,92,255,\.55\)\)\}\}/);
+      assert.match(css, /\.ai-flow-field\.is-generating \.ai-spark\{animation:ai-spark-breathe 1\.6s ease-in-out infinite;transform-origin:center\}/);
+      assert.match(css, /@media \(prefers-reduced-motion:reduce\)\{[\s\S]*?\.ai-flow-field\.is-generating \.ai-spark\{animation:ai-spark-fade 2\.4s ease-in-out infinite;transform:none;filter:none;color:#0a63d1\}/);
+      assert.match(css, /\.ai-flow \.ai-send[^{]*\{[^}]*border:0[^}]*background:transparent/);
+      await h.fill('Ask AI', 'Pay the electric bill');
+      assert.equal(h.document.querySelector('.ai-panel'), null);
+      assert.equal(h.document.querySelector('.ai-hint'), null);
+      assert.equal(h.document.querySelector('.ai-draft-heading'), null);
+      const send = h.document.querySelector<HTMLButtonElement>('[aria-label="Send"]');
+      assert.ok(send);
+      assert.equal(send.getAttribute('title'), 'Send (Enter) · Shift+Enter for a new line');
+      assert.equal(send.querySelector('svg')?.getAttribute('aria-hidden'), 'true');
+      assert.equal(send.textContent, '');
+      await h.click('[aria-label="Send"]');
+      await h.until(() => !!h.document.querySelector('[data-testid="ai-disclosure"]'), 'disclosure');
+      assert.equal(h.document.querySelector('.ai-draft-heading'), null);
+      assert.equal(h.document.querySelector('.ai-hint'), null);
+      assert.equal(h.document.querySelector('[data-testid="ai-provider-chip"]'), null);
+      assert.equal(h.document.querySelector('[aria-label="Close"]')?.textContent, '✕');
+      await h.click('[data-testid="ai-disclosure-continue"]');
+      await h.until(() => h.document.querySelector('[data-testid="ai-draft-chip"]')?.textContent === '✦ Draft', 'draft');
+      const ask = h.document.querySelector<HTMLInputElement>('[aria-label="Ask AI"]');
+      assert.equal(ask?.placeholder, 'Ask AI');
+      assert.equal(h.rawGenerations.length, 1);
+      const raw = h.rawGenerations[0];
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      assert.deepEqual(Object.keys(parsed), ['workspaceId', 'expectedRevision', 'expectedSettingsRevision', 'prompt']);
+      assert.equal(parsed.prompt, 'Pay the electric bill');
+      assert.equal(raw, JSON.stringify({
+        workspaceId: parsed.workspaceId,
+        expectedRevision: parsed.expectedRevision,
+        expectedSettingsRevision: parsed.expectedSettingsRevision,
+        prompt: parsed.prompt,
+      }));
+    } finally { await h.cleanup(); }
+  });
+
+  await t.test('generating breathes the spark and replaces send with stop', async () => {
+    const h = await harness('hold');
+    try {
+      await h.render();
+      await h.generate('Pay the electric bill');
+      await h.until(() => h.status() === 'generating', 'generating');
+      assert.equal(h.document.querySelector('.ai-panel'), null);
+      assert.equal(h.document.querySelector('.ai-spinner'), null);
+      assert.equal(h.document.querySelector('.ai-progress'), null);
+      assert.equal(h.document.querySelector('.ai-status'), null);
+      assert.equal(h.document.querySelector('[data-testid="ai-progress-model"]'), null);
+      assert.equal(h.document.querySelector('[aria-label="Send"]'), null);
+      const field = h.document.querySelector<HTMLTextAreaElement>('[data-testid="ai-flow-field"]');
+      assert.equal(field?.readOnly, true);
+      assert.equal(field?.value, 'Pay the electric bill');
+      assert.ok(h.document.querySelector('.ai-flow-field.is-generating .ai-spark'));
+      const bar = h.document.querySelector('[role="progressbar"]');
+      assert.ok(bar?.classList.contains('sr-only'));
+      assert.ok(bar?.getAttribute('aria-valuetext'));
+      const live = h.document.querySelector('[data-testid="ai-live"]');
+      assert.ok(live?.classList.contains('sr-only'));
+      assert.ok((live?.textContent ?? '').length > 0);
+      const stop = h.document.querySelector<HTMLButtonElement>('[data-testid="ai-cancel"]');
+      assert.equal(stop?.getAttribute('aria-label'), 'Stop');
+      assert.equal(stop?.getAttribute('title'), 'Stop');
+      assert.equal(stop?.textContent, '');
+      await h.click('[data-testid="ai-cancel"]');
+      await h.until(() => !!h.document.querySelector('[data-testid="ai-notice"]'), 'cancelled notice');
+      assert.match(h.document.querySelector('[data-testid="ai-notice"]')?.textContent ?? '', /Cancelled\. Nothing was changed\./);
+      assert.equal(h.document.querySelector('.ai-draft-heading'), null);
+      assert.equal(h.document.querySelector('.ai-panel') !== null, true);
+      assert.equal(field?.value, 'Pay the electric bill');
+    } finally { await h.cleanup(); }
+  });
+
+  await t.test('the panel opens for setup, notices, and the character counter', async () => {
+    const missing = await harness('ready', {unconfigured: true});
+    try {
+      await missing.render();
+      await missing.until(() => missing.requests.some(item => item.method === 'GET' && item.path === '/api/ai/config'), 'config loaded');
+      await missing.fill('Ask AI', 'Pay the electric bill');
+      const send = missing.document.querySelector<HTMLButtonElement>('[aria-label="Send"]');
+      assert.equal(send?.disabled, true);
+      assert.equal(missing.document.querySelector('.ai-panel'), null);
+      const field = missing.document.querySelector<HTMLTextAreaElement>('[data-testid="ai-flow-field"]');
+      await act(async () => { field!.dispatchEvent(new missing.dom.window.KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true})); });
+      await missing.until(() => /AI isn.t set up/.test(missing.document.querySelector('[data-testid="ai-error"]')?.textContent ?? ''), 'setup notice');
+      assert.equal(missing.document.querySelector('.ai-draft-heading'), null);
+      assert.equal(missing.document.querySelector('.ai-hint'), null);
+      assert.equal(missing.document.querySelector('[data-testid="ai-provider-chip"]'), null);
+      assert.ok(missing.document.querySelector('[data-testid="ai-open-settings"]'));
+      assert.equal(missing.document.querySelector('[aria-label="Close"]')?.textContent, '✕');
+      await act(async () => { field!.dispatchEvent(new missing.dom.window.KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true})); });
+      assert.equal(missing.document.querySelector('.ai-panel'), null);
+      assert.equal(field?.value, 'Pay the electric bill');
+    } finally { await missing.cleanup(); }
+
+    const counted = await harness('ready');
+    try {
+      await counted.render();
+      await counted.fill('Ask AI', 'a'.repeat(PROMPT_COUNTER_AT));
+      await counted.until(() => !!counted.document.querySelector('[data-testid="ai-char-count"]'), 'counter');
+      assert.match(counted.document.querySelector('[data-testid="ai-char-count"]')?.textContent ?? '', /3,600 \/ 4,000/);
+      assert.equal(counted.document.querySelector<HTMLButtonElement>('[aria-label="Send"]')?.disabled, false);
+      await counted.fill('Ask AI', 'a'.repeat(PROMPT_CHAR_LIMIT + 1));
+      assert.equal(counted.document.querySelector<HTMLButtonElement>('[aria-label="Send"]')?.disabled, true);
+      assert.match(counted.document.querySelector('[data-testid="ai-char-count"]')?.textContent ?? '', /characters over the limit/);
+      assert.equal(counted.ai.generations, 0);
+      const field = counted.document.querySelector<HTMLTextAreaElement>('[data-testid="ai-flow-field"]');
+      await act(async () => { field!.dispatchEvent(new counted.dom.window.KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true})); });
+      assert.equal(counted.ai.generations, 0);
+    } finally { await counted.cleanup(); }
+  });
+
+  await t.test('Settings in the workspace menu and the platform shortcut open the same right sheet', async () => {
+    const h = await harness('ready');
+    const restoreNavigator = stubNavigatorPlatform('Linux x86_64', 'Node.js/22');
+    try {
+      await h.render();
+      await h.click('[aria-label="Manage workspace"]');
+      const row = h.document.querySelector<HTMLButtonElement>('[data-testid="workspace-settings"]');
+      assert.ok(row);
+      assert.match(row.textContent ?? '', /Settings/);
+      assert.match(row.textContent ?? '', /⌘,/);
+      assert.equal(h.document.querySelector('[aria-label="Settings"]'), null);
+      await h.click('[data-testid="workspace-settings"]');
+      await h.until(() => !!h.document.querySelector('[data-testid="ai-settings"]'), 'menu opened settings');
+      assertSettingsSheet(h.document);
+      assert.equal(h.document.querySelector('.workspace-management-surface'), null);
+      await h.click('[data-testid="ai-settings-close"]');
+      await h.until(() => !h.document.querySelector('[data-testid="ai-settings"]'), 'settings closed');
+
+      await expectShortcut(h, 'linux ctrl comma', {ctrl: true}, true);
+      await expectShortcut(h, 'linux meta comma', {meta: true}, false);
+      await expectShortcut(h, 'linux ctrl comma while composing', {ctrl: true, composing: true}, false);
+
+      restoreNavigator();
+      stubNavigatorPlatform('MacIntel', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)');
+      await expectShortcut(h, 'mac command comma', {meta: true}, true);
+      await expectShortcut(h, 'mac ctrl comma', {ctrl: true}, false);
+      await expectShortcut(h, 'mac command and ctrl comma', {meta: true, ctrl: true}, false);
+      await expectShortcut(h, 'mac command comma while composing', {meta: true, composing: true}, false);
+      restoreNavigator();
+      stubNavigatorPlatform('', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)');
+      await expectShortcut(h, 'mac user agent command comma', {meta: true}, true);
+      await expectShortcut(h, 'mac user agent ctrl comma', {ctrl: true}, false);
+    } finally {
+      restoreNavigator();
+      await h.cleanup();
+    }
+  });
+
+  await t.test('a saved Copilot provider is configured without an API key', async () => {
+    const h = await harness('ready');
+    try {
+      h.ai.selectCopilot();
+      await h.render();
+      await h.until(() => h.requests.some(item => item.path === '/api/ai/config'), 'config');
+      const field = h.document.querySelector<HTMLTextAreaElement>('[data-testid="ai-flow-field"]');
+      assert.equal(field?.placeholder, 'Ask AI');
+      await h.fill('Ask AI', 'Add a checkout step after Cart');
+      assert.equal(h.document.querySelector<HTMLButtonElement>('[aria-label="Send"]')?.disabled, false);
+      await act(async () => { field!.dispatchEvent(new h.dom.window.KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true})); });
+      await h.until(() => !!h.document.querySelector('[data-testid="ai-disclosure"]'), 'copilot disclosure');
+      assert.match(h.document.querySelector('[data-testid="ai-disclosure"]')?.textContent ?? '', /Sent to GitHub Copilot/);
+      assert.doesNotMatch(h.document.querySelector('[data-testid="ai-disclosure"]')?.textContent ?? '', /OpenAI-compatible/);
+      assert.equal(h.ai.generations, 0);
+      assert.equal(h.ai.tests.length, 0);
+      await h.click('[data-testid="ai-disclosure-continue"]');
+      await h.until(() => h.ai.generations === 1, 'copilot generation started');
+    } finally { await h.cleanup(); }
+  });
+
+  await t.test('Copilot settings use the status route and do not generate', async () => {
+    const h = await harness('ready');
+    try {
+      await h.render();
+      await h.openSettings();
+      const before = h.ai.copilotHits;
+      await chooseProvider(h, 'copilot');
+      await h.until(() => /Signed in as GE-N/.test(h.document.querySelector('[data-testid="ai-copilot-status"]')?.textContent ?? ''), 'signed in');
+      assert.ok(h.ai.copilotHits > before);
+      assert.equal(h.ai.generations, 0);
+      assert.equal(h.ai.tests.length, 0);
+      assert.match(h.document.body.textContent ?? '', /No API key needed/);
+      assert.equal(h.document.querySelector('[data-testid="ai-api-key"]'), null);
+      await h.click('[aria-label="Browse models"]');
+      await h.until(() => !!h.document.querySelector('[data-model-id="auto"]'), 'browse lists auto');
+      assert.ok(h.document.querySelector('[data-model-id="claude-sonnet"]'));
+      const putsBefore = h.ai.puts.length;
+      await h.click('[data-testid="ai-save"]');
+      await h.until(() => h.ai.puts.length === putsBefore + 1, 'copilot saved');
+      const put = h.ai.puts.at(-1) as {provider?: string; model?: string; credential?: {action?: string; apiKey?: string}};
+      assert.equal(put.provider, 'copilot');
+      assert.equal(put.model, 'auto');
+      assert.equal(put.credential?.action, 'keep');
+      assert.equal(put.credential?.apiKey, undefined);
+      await h.click('[data-testid="ai-test-connection"]');
+      await h.until(() => h.ai.tests.length === 1, 'copilot tested');
+      assert.equal((h.ai.tests[0] as {provider?: string; apiKey?: string}).provider, 'copilot');
+      assert.equal((h.ai.tests[0] as {apiKey?: string}).apiKey, undefined);
+      assert.equal(h.ai.puts.length, putsBefore + 1);
+      assert.equal(h.ai.generations, 0);
+      h.ai.setCopilotMode('out');
+      await chooseProvider(h, 'openrouter');
+      await chooseProvider(h, 'copilot');
+      await h.until(() => /Not signed in to Copilot/.test(h.document.querySelector('[data-testid="ai-copilot-status"]')?.textContent ?? ''), 'signed out');
+      assert.match(h.document.body.textContent ?? '', /copilot login/);
+      assert.equal(h.document.querySelector('[aria-label="Model"]'), null);
+      assert.equal(h.ai.generations, 0);
+      h.ai.setCopilotMode('missing');
+      await h.click('[data-testid="ai-copilot-check"]');
+      await h.until(() => /isn.t installed/.test(h.document.querySelector('[data-testid="ai-copilot-status"]')?.textContent ?? ''), 'not installed');
+      assert.match(h.document.body.textContent ?? '', /bash scripts\/setup\.sh/);
+      h.ai.setCopilotMode('fail');
+      await h.click('[data-testid="ai-copilot-check"]');
+      await h.until(() => /Couldn.t check Copilot/.test(h.document.body.textContent ?? ''), 'status failed');
+      assert.equal(h.document.querySelector('[data-testid="ai-api-key"]'), null);
+      assert.equal(h.ai.tests.length, 1);
+      assert.equal(h.ai.generations, 0);
+    } finally { await h.cleanup(); }
+  });
+
+  await t.test('Copilot error panels name the provider and keep OpenRouter links off', async () => {
+    const h = await harness('ready');
+    try {
+      h.ai.selectCopilot();
+      await h.render();
+      await h.fill('Ask AI', 'Add a checkout step after Cart');
+      h.ai.failGeneration('NOT_SIGNED_IN', "Copilot isn't signed in.");
+      await h.generate('Add a checkout step after Cart');
+      await h.until(() => /Copilot isn.t signed in/.test(h.document.querySelector('[data-testid="ai-error"]')?.textContent ?? ''), 'signed-out panel');
+      const panel = h.document.querySelector('[data-testid="ai-error"]');
+      assert.ok(panel?.querySelector('.ai-state-title'));
+      assert.match(panel?.querySelector('.ai-state-body')?.textContent ?? '', /copilot login/);
+      assert.ok(panel?.querySelector('.ai-code'));
+      assert.equal(panel?.querySelector('a[href*="openrouter.ai"]'), null);
+      assert.ok(h.document.querySelector('[data-testid="ai-retry"]'));
+      assert.ok(h.document.querySelector('[data-testid="ai-open-settings"]'));
+      h.ai.failGeneration('NOT_SIGNED_IN', "Copilot isn't installed");
+      await h.click('[data-testid="ai-retry"]');
+      await h.until(() => /Copilot isn.t installed/.test(h.document.querySelector('.ai-state-title')?.textContent ?? ''), 'not installed panel');
+      h.ai.failGeneration('POLICY_OFF', 'Copilot is off for this account.');
+      await h.generate('Add a checkout step after Cart');
+      await h.until(() => /Copilot is off for this account/.test(h.document.querySelector('.ai-state-title')?.textContent ?? ''), 'policy panel');
+      assert.equal(h.document.querySelector('[data-testid="ai-retry"]'), null);
+      h.ai.failGeneration('NO_SEAT', 'GE-N has no Copilot license.');
+      await h.generate('Add a checkout step after Cart');
+      await h.until(() => /GE-N has no Copilot license/.test(h.document.querySelector('.ai-state-body')?.textContent ?? ''), 'seat panel');
+      h.ai.failGeneration('MODEL_UNAVAILABLE', 'The model is not available.');
+      await h.generate('Add a checkout step after Cart');
+      await h.until(() => /isn.t on your Copilot plan/.test(h.document.querySelector('.ai-state-body')?.textContent ?? ''), 'model panel');
+      assert.equal(h.document.querySelector('a[href*="openrouter.ai"]'), null);
     } finally { await h.cleanup(); }
   });
 });
@@ -1671,9 +2086,9 @@ function captureUndoWindow() {
 
 async function describeAndApply(h: Awaited<ReturnType<typeof harness>>, prompt: string) {
   sizeViewport(h.document);
-  const asking = h.document.querySelector('[aria-label="Ask for changes"]');
+  const asking = h.document.querySelector('[aria-label="Ask AI"]');
   if (asking) {
-    await h.fill('Ask for changes', prompt);
+    await h.fill('Ask AI', prompt);
     await act(async () => { asking.dispatchEvent(new h.dom.window.KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true})); });
   } else await h.generate(prompt);
   for (let attempt = 0; attempt < 20; attempt++) {
@@ -1770,7 +2185,7 @@ type Job = {id: string; workspaceId: string; baseRevision: number; state: 'runni
 type ScenarioService = ReturnType<typeof createScenarios>;
 
 type CatalogFixture = {id: string; name?: string};
-type HarnessOptions = {deviceId?: string; failSave?: boolean; unconfigured?: boolean; savedModel?: string; catalog?: CatalogFixture[]; failCatalog?: boolean};
+type HarnessOptions = {deviceId?: string; failSave?: boolean; unconfigured?: boolean; savedModel?: string; catalog?: CatalogFixture[]; failCatalog?: boolean; keySource?: 'keychain' | 'session' | 'env'};
 
 function wideCatalog(): CatalogFixture[] {
   const models: CatalogFixture[] = [];
@@ -1780,6 +2195,21 @@ function wideCatalog(): CatalogFixture[] {
   models.push({id: 'anthropic/claude-haiku-4.5'});
   models.push({id: 'custom/writer', name: 'House Claude draft'});
   return models;
+}
+
+async function editSavedKey(h: Awaited<ReturnType<typeof harness>>) {
+  await h.until(() => !!h.document.querySelector('[data-testid="ai-key-edit"]'), 'edit key');
+  await h.click('[data-testid="ai-key-edit"]');
+  await h.until(() => (h.document.querySelector('[data-testid="ai-api-key"]') as HTMLInputElement).readOnly === false, 'key editable');
+}
+
+async function chooseProvider(h: {dom: JSDOM; document: Document}, id: string) {
+  await act(async () => {
+    const select = h.document.querySelector<HTMLSelectElement>('[data-testid="ai-provider"]');
+    assert.ok(select, 'provider dropdown');
+    Object.getOwnPropertyDescriptor(h.dom.window.HTMLSelectElement.prototype, 'value')!.set!.call(select, id);
+    select.dispatchEvent(new h.dom.window.Event('change', {bubbles: true}));
+  });
 }
 
 function catalogIds(document: Document) {
@@ -1807,10 +2237,14 @@ async function harness(mode: Mode, options: HarnessOptions = {}) {
   let workspaceId = '';
   const runs = new Map<string, unknown>();
   const requests: {method: string; path: string; body?: Record<string, unknown>}[] = [];
+  const rawGenerations: string[] = [];
+  const testHooks: {openAiSettings?: (returnTo?: HTMLElement) => void} = {};
+  (globalThis as {__tntTestHooks?: typeof testHooks}).__tntTestHooks = testHooks;
   const fetchImpl = async (path: string, init?: {method?: string; body?: string}) => {
     const url = new URL(path, 'http://tnt.local');
     const method = init?.method ?? 'GET';
     const body = init?.body ? JSON.parse(init.body) as Record<string, unknown> : undefined;
+    if (method === 'POST' && url.pathname === '/api/ai/generations' && typeof init?.body === 'string') rawGenerations.push(init.body);
     requests.push({method, path: url.pathname, ...(body ? {body: structuredClone(body)} : {})});
     try {
       if (method === 'GET' && url.pathname === '/api/workspaces') return Response.json(await service.listWorkspaces(url.searchParams.get('q') ?? ''));
@@ -1870,7 +2304,7 @@ async function harness(mode: Mode, options: HarnessOptions = {}) {
     assert.fail(label + ' — status ' + (document.querySelector('[data-testid="ai-flow"]')?.getAttribute('data-ai-status') ?? 'missing') + ' — ' + (document.body.textContent ?? '').slice(0, 400));
   };
   return {
-    dom, document, service, ai, requests,
+    dom, document, service, ai, requests, rawGenerations,
     get workspaceId() { return workspaceId; },
     status: () => document.querySelector('[data-testid="ai-flow"]')?.getAttribute('data-ai-status') ?? '',
     reason: () => document.querySelector('[data-testid="ai-confirm-reason"]')?.textContent ?? '',
@@ -1891,14 +2325,18 @@ async function harness(mode: Mode, options: HarnessOptions = {}) {
     },
     openSettings: async () => {
       if (!document.querySelector('[data-testid="ai-settings"]')) {
-        const field = document.querySelector<HTMLTextAreaElement>('[data-testid="ai-flow-field"]');
-        if (field && !document.querySelector('[data-testid="ai-provider-chip"]')) await act(async () => { field.focus(); });
-        await click('[data-testid="ai-provider-chip"]');
+        const button = document.querySelector<HTMLElement>('[data-testid="ai-open-settings"]');
+        if (button) await click('[data-testid="ai-open-settings"]');
+        else {
+          const field = document.querySelector<HTMLElement>('[data-testid="ai-flow-field"]');
+          assert.ok(testHooks.openAiSettings, 'ai settings opener');
+          await act(async () => { testHooks.openAiSettings!(field ?? undefined); });
+        }
       }
       await until(() => !!document.querySelector('[data-testid="ai-api-key"]'), 'ai settings');
     },
     generate: async (prompt: string) => {
-      await fill('Describe a flow', prompt);
+      await fill('Ask AI', prompt);
       const field = document.querySelector<HTMLTextAreaElement>('[data-testid="ai-flow-field"]');
       assert.ok(field, 'ai flow field');
       await act(async () => { field.dispatchEvent(new dom.window.KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true})); });
@@ -1925,6 +2363,7 @@ async function harness(mode: Mode, options: HarnessOptions = {}) {
     },
     cleanup: async () => {
       if (mounted) { mounted = false; await act(async () => root.unmount()); }
+      delete (globalThis as {__tntTestHooks?: unknown}).__tntTestHooks;
       dom.window.close();
       for (const [key, descriptor] of previous) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key); }
       await rm(directory, {recursive: true, force: true, maxRetries: 5, retryDelay: 50});
@@ -1934,8 +2373,8 @@ async function harness(mode: Mode, options: HarnessOptions = {}) {
 
 type FakeConfig = {
   settingsRevision: number;
-  selected: 'openrouter' | 'openai-compatible';
-  providers: Record<'openrouter' | 'openai-compatible', {model: string; baseUrl?: string; configured: boolean; keySource?: 'keychain' | 'session'; credentialRevision: number; storageAvailable: boolean}>;
+  selected: 'openrouter' | 'openai-compatible' | 'copilot';
+  providers: Record<'openrouter' | 'openai-compatible', {model: string; baseUrl?: string; configured: boolean; keySource?: 'keychain' | 'session' | 'env'; credentialRevision: number; storageAvailable: boolean}> & {copilot?: {model: string}};
 };
 
 function unconfiguredConfig(): FakeConfig {
@@ -1950,6 +2389,12 @@ function unconfiguredConfig(): FakeConfig {
 }
 
 function applyPut(config: FakeConfig, body: Record<string, unknown> | undefined) {
+  if (body?.provider === 'copilot') {
+    config.selected = body.selected === 'openai-compatible' || body.selected === 'openrouter' || body.selected === 'copilot' ? body.selected : 'copilot';
+    config.providers.copilot = {model: typeof body.model === 'string' ? body.model : 'auto'};
+    config.settingsRevision += 1;
+    return structuredClone(config);
+  }
   const id = body?.provider === 'openai-compatible' ? 'openai-compatible' : 'openrouter';
   const entry = config.providers[id];
   if (typeof body?.model === 'string') entry.model = body.model;
@@ -2015,6 +2460,7 @@ function createFake(mode: Mode, service: ScenarioService, options: HarnessOption
   const modelQueries: string[] = [];
   const heldJobs = new Set<string>();
   let config: FakeConfig = options.unconfigured ? unconfiguredConfig() : savedConfig(options.savedModel);
+  if (options.keySource && !options.unconfigured) config.providers.openrouter.keySource = options.keySource;
   let released = false;
   let holdTest = false;
   let holdNext = false;
@@ -2023,6 +2469,9 @@ function createFake(mode: Mode, service: ScenarioService, options: HarnessOption
   const counts = {generations: 0, previews: 0, applies: 0, cancels: 0, undos: 0, inflight: 0};
   const calls: string[] = [];
   let failUndo = false;
+  let copilotMode: 'in' | 'out' | 'missing' | 'fail' = 'in';
+  let copilotHits = 0;
+  let scriptedFailure: {code: string; message: string} | undefined;
   return {
     get generations() { return counts.generations; },
     get previews() { return counts.previews; },
@@ -2044,6 +2493,10 @@ function createFake(mode: Mode, service: ScenarioService, options: HarnessOption
     holdNextTest() { holdTest = true; },
     holdNextJob() { holdNext = true; },
     rejectNextGeneration() { rejectGeneration = true; },
+    get copilotHits() { return copilotHits; },
+    setCopilotMode(next: 'in' | 'out' | 'missing' | 'fail') { copilotMode = next; },
+    selectCopilot() { config.selected = 'copilot'; config.providers.copilot = {model: 'auto'}; config.settingsRevision = Math.max(config.settingsRevision, 1); },
+    failGeneration(code: string, message: string) { scriptedFailure = {code, message}; },
     releaseTest() { holdTest = false; for (const resolve of testWaiters.splice(0)) resolve(); },
     failNextPut() { failPut = true; },
     release() {
@@ -2058,6 +2511,13 @@ function createFake(mode: Mode, service: ScenarioService, options: HarnessOption
     async route(method: string, pathname: string, body?: Record<string, unknown>) {
       const path = pathname.split('?')[0];
       if (method === 'GET' && path === '/api/ai/config') return {status: 200, body: structuredClone(config)};
+      if (method === 'GET' && path === '/api/ai/copilot/status') {
+        copilotHits += 1;
+        if (copilotMode === 'fail') return {status: 500, body: {error: 'Copilot status failed.', code: 'REQUEST_FAILED'}};
+        if (copilotMode === 'missing') return {status: 200, body: {installed: false, signedIn: false, models: []}};
+        if (copilotMode === 'out') return {status: 200, body: {installed: true, signedIn: false, models: []}};
+        return {status: 200, body: {installed: true, signedIn: true, login: 'GE-N', via: 'gh-cli', models: [{id: 'auto', name: 'Auto'}, {id: 'claude-sonnet', name: 'Claude'}]}};
+      }
       if (method === 'GET' && path === '/api/ai/models') {
         modelQueries.push(pathname);
         if (options.failCatalog) return {status: 502, body: {error: 'The model catalog is unavailable.', code: 'PROVIDER_UNAVAILABLE'}};
@@ -2077,6 +2537,14 @@ function createFake(mode: Mode, service: ScenarioService, options: HarnessOption
       if (method === 'POST' && path === '/api/ai/generations') {
         calls.push('generate');
         generationBodies.push(structuredClone(body));
+        if (scriptedFailure) {
+          const failure = scriptedFailure;
+          scriptedFailure = undefined;
+          counts.generations++;
+          const failedJob: Job = {id: crypto.randomUUID(), workspaceId: String(body?.workspaceId), baseRevision: Number(body?.expectedRevision), state: 'failed', phase: 'model', error: {code: failure.code, message: failure.message, retryable: false}};
+          jobs.set(failedJob.id, failedJob);
+          return {status: 202, body: viewOf(failedJob, mode)};
+        }
         if (rejectGeneration) {
           rejectGeneration = false;
           config = {...config, settingsRevision: config.settingsRevision + 1};
@@ -2457,7 +2925,7 @@ test('empty and YAML-only workspaces open on the contextual canvas', async () =>
     root = createRoot(document.getElementById('root')!);
     await render();
     for (let attempt = 0; attempt < 40; attempt++) {
-      if (document.querySelector('.artifact-id')?.textContent?.includes(id)) return;
+      if (document.querySelector('[aria-label="Manage workspace"]')?.getAttribute('data-workspace-id') === id) return;
       await act(async () => { await settle(); });
     }
     assert.fail('workspace ' + id + ' did not load');
@@ -2486,10 +2954,12 @@ test('empty and YAML-only workspaces open on the contextual canvas', async () =>
     assert.match(document.querySelector('.sequence-empty-hint')?.textContent ?? '', /Create one to start a sequence/);
     const field = document.querySelector<HTMLTextAreaElement>('[data-testid="ai-flow-field"]');
     assert.ok(field);
-    assert.equal(field.getAttribute('aria-label'), 'Describe a flow');
+    assert.equal(field.getAttribute('aria-label'), 'Ask AI');
+    assert.equal(field.placeholder, 'Ask AI');
     assert.equal(document.querySelector('.ai-panel'), null);
     await act(async () => { field.focus(); });
-    assert.equal(document.querySelector('.ai-draft-heading')?.textContent, 'Describe a flow');
+    assert.equal(document.querySelector('.ai-panel'), null);
+    assert.equal(document.querySelector('.ai-draft-heading'), null);
     await reload(empty.id);
     contextual(/No scenarios/);
     await reload(yamlOnly.id);

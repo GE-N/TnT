@@ -5,8 +5,9 @@ import {readFile, stat, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {test} from 'node:test';
 import {createAi} from '../server/ai/index.js';
-import {MAX_OUTPUT_TOKENS, MAX_PROVIDER_RETRIES, MAX_UPSTREAM_POSTS, RESPONSE_BYTE_LIMIT, SUBMISSION_DEADLINE_MS} from '../server/ai/job.js';
+import {MAX_ATTEMPT_POSTS, MAX_OUTPUT_TOKENS, MAX_PROVIDER_RETRIES, MAX_REPAIR_POSTS, MAX_UPSTREAM_POSTS, RESPONSE_BYTE_LIMIT, SUBMISSION_DEADLINE_MS} from '../server/ai/job.js';
 import {PROMPT_CHAR_LIMIT, REQUEST_BYTE_LIMIT, USER_PROMPT_CHAR_LIMIT, packPrompt, schemaAttachment} from '../server/ai/prompt.js';
+import {createFakeCopilotRuntime} from '../server/ai/providers/copilot-runtime.js';
 import {createFakeProvider, type FakeResult} from '../server/ai/providers/fake.js';
 import {createOpenAiCompatibleProvider} from '../server/ai/providers/openai-compatible.js';
 import {ProviderRequestError} from '../server/ai/providers/types.js';
@@ -72,7 +73,9 @@ async function settle<T extends {state: string}>(ai: {get(id: string): Promise<T
 
 test('generation limits match the provider budget', () => {
   assert.equal(SUBMISSION_DEADLINE_MS, 120_000);
-  assert.equal(MAX_UPSTREAM_POSTS, 2);
+  assert.equal(MAX_ATTEMPT_POSTS, 2);
+  assert.equal(MAX_REPAIR_POSTS, 2);
+  assert.equal(MAX_UPSTREAM_POSTS, 4);
   assert.equal(MAX_PROVIDER_RETRIES, 1);
   assert.equal(MAX_REPAIR_ROUNDS, 1);
   assert.equal(MAX_OUTPUT_TOKENS, 8_192);
@@ -622,18 +625,36 @@ function completionResponse(content: string, extra: Record<string, unknown> = {}
   return new Response(JSON.stringify({choices: [{message: {content}, finish_reason: 'stop'}], ...extra}), {status, headers: {'content-type': 'application/json', ...headers}});
 }
 
-async function adapterJob(preset: 'openrouter' | 'openai-compatible', handler: (post: number, init: RequestInit | undefined) => Promise<Response> | Response, options: {deadlineMs?: number} = {}) {
+async function adapterJob(preset: 'openrouter' | 'openai-compatible', handler: (post: number, init: RequestInit | undefined) => Promise<Response> | Response, options: {deadlineMs?: number; fireDeadlineWhenPosted?: boolean} = {}) {
   const posts: {url: string; headers: Headers; body: Record<string, unknown>}[] = [];
   const logs: string[] = [];
   const f = await authoringFixture();
+  let releaseDeadline: () => void = () => {};
+  const posted = new Promise<void>(resolve => { releaseDeadline = resolve; });
   const fetchImpl: typeof fetch = async (url, init) => {
     const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
     posts.push({url: String(url), headers: new Headers(init?.headers), body});
+    if (options.fireDeadlineWhenPosted) releaseDeadline();
     return handler(posts.length, init);
   };
   const ai = createAi({
     root: f.root, authoring: f.service.authoring, readWorkspace: id => f.service.workspace(id), env: {}, secrets: memorySecrets(), log: line => logs.push(line),
     timeouts: options.deadlineMs ? {deadlineMs: options.deadlineMs} : undefined,
+    scheduler: options.fireDeadlineWhenPosted ? {
+      now: () => Date.now(),
+      delay(ms, signal) {
+        return new Promise((resolve, reject) => {
+          if (signal?.aborted) { reject(abortError()); return; }
+          const timer = setTimeout(() => resolve(), ms);
+          signal?.addEventListener('abort', () => { clearTimeout(timer); reject(abortError()); }, {once: true});
+        });
+      },
+      schedule(_ms, fn) {
+        const waiting = posted.then(fn);
+        void waiting;
+        return () => { releaseDeadline = () => {}; };
+      },
+    } : undefined,
     provider: createOpenAiCompatibleProvider({
       baseUrl: 'https://api.example.com/v1', model: preset === 'openrouter' ? 'vendor/model' : 'gpt-test', apiKey: 'sk-TEST-KEY', fetch: fetchImpl, preset,
     }),
@@ -703,27 +724,28 @@ test('the generic OpenAI-compatible provider still generates', async () => {
   } finally { await g.cleanup(); }
 });
 
-test('json_schema fallback plus a needed repair stays at two posts', async () => {
+test('a json_schema fallback does not spend the repair budget', async () => {
   const bad = structuredClone(exampleDraft) as {visits: {operations: {destination?: {visitKey?: string}}[]}[]};
   bad.visits[0].operations[1].destination!.visitKey = 'missingVisit';
   const g = await adapterJob('openai-compatible', post => {
-    if (post === 1) return new Response(JSON.stringify({error: {message: 'json_schema response_format is not supported'}}), {status: 400, headers: {'content-type': 'application/json'}});
+    if (post === 1 || post === 3) return new Response(JSON.stringify({error: {message: 'json_schema response_format is not supported'}}), {status: 400, headers: {'content-type': 'application/json'}});
     if (post === 2) return completionResponse(JSON.stringify(bad));
+    if (post === 4) return completionResponse(JSON.stringify(exampleDraft));
     throw new Error(`unexpected post ${post}`);
   });
   try {
     const job = await settle(g.ai, (await g.ai.start(inputOf(g.f.workspace))).id);
-    assert.equal(g.posts.length, 2);
+    assert.equal(g.posts.length, 4);
     assert.equal((g.posts[1].body.response_format as {type?: string}).type, 'json_object');
+    assert.equal((g.posts[3].body.response_format as {type?: string}).type, 'json_object');
     const compact = JSON.stringify(modelDraftSchema(JSON.parse(readFileSync(new URL('../docs/contracts/ai-flow-v1/flow-draft.schema.json', import.meta.url), 'utf8'))));
     const systemOf = (body: Record<string, unknown>) => (body.messages as {content: string}[])[0].content;
     assert.equal(systemOf(g.posts[0].body).includes(compact), false);
     assert.equal(systemOf(g.posts[1].body).includes(compact), true);
-    assert.equal(job.state, 'failed');
-    assert.equal(job.error?.code, 'AUTHORING_INVALID');
-    assert.equal(job.error?.retryable, false);
-    assert.equal(job.preview?.applicable, false);
-    assert.ok(job.draft);
+    assert.equal(systemOf(g.posts[2].body).includes(compact), false);
+    assert.equal(systemOf(g.posts[3].body).includes(compact), true);
+    assert.equal(job.state, 'pending');
+    assert.equal(job.preview?.applicable, true);
   } finally { await g.cleanup(); }
 });
 
@@ -761,7 +783,7 @@ test('a mid-stream error, a timeout, HTTP 402, and a 200 error body each make on
     };
     if (init?.signal?.aborted) { abort(); return; }
     init?.signal?.addEventListener('abort', abort, {once: true});
-  }), {deadlineMs: 40});
+  }), {deadlineMs: 40, fireDeadlineWhenPosted: true});
   const credits = await adapterJob('openrouter', () => new Response(JSON.stringify({error: {message: 'pay sk-TEST-KEY'}}), {status: 402, headers: {'content-type': 'application/json'}}));
   const embedded = await adapterJob('openrouter', () => new Response(JSON.stringify({error: {code: 402, message: 'pay sk-TEST-KEY'}}), {status: 200, headers: {'content-type': 'application/json'}}));
   const overloaded = await adapterJob('openrouter', () => new Response(JSON.stringify({error: {message: '<html>sk-TEST-KEY</html>', code: 'overloaded'}}), {status: 200, headers: {'content-type': 'application/json'}}));
@@ -818,6 +840,7 @@ test('a generation error keeps the saved key and removing it aborts the in-fligh
   };
   const ai = createAi({
     root: f.root, authoring: f.service.authoring, readWorkspace: id => f.service.workspace(id), env: {}, secrets, fetch: fetchImpl, log: () => {},
+    copilotRuntime: createFakeCopilotRuntime({kind: 'ok', text: 'OK'}, {signedIn: false}),
   });
   await ai.ready;
   const save = {expectedSettingsRevision: 0, selected: 'openrouter', provider: 'openrouter', model: 'vendor/model', credential: {action: 'replace', apiKey: 'sk-LIVE-KEY', storage: 'keychain'}};
@@ -826,6 +849,7 @@ test('a generation error keeps the saved key and removing it aborts the in-fligh
     const failing = createAi({
       root: f.root, authoring: f.service.authoring, readWorkspace: id => f.service.workspace(id), env: {}, secrets, log: () => {},
       fetch: async () => new Response(JSON.stringify({error: {message: 'nope sk-LIVE-KEY'}}), {status: 401, headers: {'content-type': 'application/json'}}),
+      copilotRuntime: createFakeCopilotRuntime({kind: 'ok', text: 'OK'}, {signedIn: false}),
     });
     await failing.ready;
     const failed = await settle(failing, (await failing.start({...inputOf(f.workspace), expectedSettingsRevision: 1})).id);

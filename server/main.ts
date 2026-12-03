@@ -7,6 +7,7 @@ import { createRunner, type Execute } from './runner.js';
 import { createApiHandler } from './http.js';
 import { createScenarios } from './scenarios.js';
 import { createAi } from './ai/index.js';
+import { createScenarioCatalog } from './ai/catalog.js';
 import { createMaestro } from './maestro.js';
 import {clearToolStarted,killProcess,lookupProcess,markToolStarted,recordSettledProcess} from './owned-process.js';
 import { sweepUnfinishedRuns } from './run-recovery.js';
@@ -47,7 +48,25 @@ const runner = createRunner({ artifactDirectory, execute, ownershipDirectory: ow
 const scenarios = createScenarios({ root: ownershipRoot, runner, maestro, prepareProcess: prepareProcess('mockoon'), cancelProcess: cancelProcess('mockoon'), noteProcess: noteProcess('mockoon') });
 const knowledge = createKnowledgeService({ root: ownershipRoot, guard: rootOwnership.guard, renderHtml: renderKnowledgeHtml });
 await knowledge.reconcile();
-const ai = createAi({ root: ownershipRoot, authoring: scenarios.authoring, readWorkspace: id => scenarios.workspace(id) });
+// Test-only. `npm run test:e2e` sets this so the production server answers Ask AI
+// with createFakeProvider and never opens a live provider, keychain, or Copilot session.
+const e2eStub = process.env.TNT_E2E_STUB === '1';
+if (e2eStub && (process.env.TNT_LIVE_COPILOT || process.env.TNT_PROVIDER_SMOKE_KEY)) {
+  throw new Error('TNT_E2E_STUB does not run with a live AI provider.');
+}
+const e2eAi = e2eStub ? await (await import('../e2e/ai-stub.js')).createE2eAiOverrides(ownershipRoot) : {};
+const ai = createAi({
+  root: ownershipRoot,
+  authoring: scenarios.authoring,
+  readWorkspace: id => scenarios.workspace(id),
+  readCatalog: createScenarioCatalog({
+    workspace: id => scenarios.workspace(id),
+    detail: id => scenarios.workspaceDetail(id),
+    readContext: (workspaceId, scenarioId) => knowledge.readContext(workspaceId, scenarioId),
+  }),
+  readDiagram: (workspaceId, scenarioId) => knowledge.readDiagram(workspaceId, scenarioId),
+  ...e2eAi,
+});
 await ai.ready;
 const production = process.argv.includes('--production');
 const server = createServer();

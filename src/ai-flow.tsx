@@ -1,15 +1,25 @@
 import {createPortal, flushSync} from 'react-dom';
-import {useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent} from 'react';
+import {useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent} from 'react';
 import type {CanvasGraph} from '../server/canvas.js';
 import type {Diagnostic, DraftOperation, DraftTarget, FlowDraft} from '../server/authoring/types.js';
 import type {Workspace} from '../server/scenarios.js';
 import type {DraftOverlay} from './canvas.js';
 import type {DraftPositions} from './draft-placement.js';
 import {AI_POLL_MS, ANSWER_CHAR_LIMIT, AiFlowRequestError, createAiFlowClient, PROMPT_CHAR_LIMIT, PROMPT_COUNTER_AT, type AiPublicConfig, type ApplyResponse, type GenerationPhase, type GenerationView, type ProviderId} from './ai-flow-client.js';
+import {knowledgeClient} from './knowledge-client.js';
+import type {KnowledgeDraftOffer} from './knowledge-sheet.js';
+import {DiagramCard} from './diagram-preview.js';
+import {attachmentFromBytes, CANT_READ_IMAGES, plainDiagramError, type DiagramAttachment} from './diagram-intake.js';
 import {subscribeAiConfig} from './ai-settings.js';
 import {VersionsSheet} from './ai-versions-sheet.js';
 import {closePanel as closeSidePanel, openPanel as openSidePanel, useSidePanels} from './side-panels.js';
-import {capsuleMode, makeVersion, readAiVersions, relativeVersionTime, sharedScreenIds, UNDO_WINDOW_MS, withPoppedVersion, withPushedVersion, type AiVersionsState, type FlowVersion, type VersionCanvasPreview} from './ai-versions.js';
+import {capsuleMode, makeVersion, readAiVersions, relativeVersionTime, sharedScreenIds, withPoppedVersion, withPushedVersion, type AiVersionsState, type FlowVersion, type VersionCanvasPreview} from './ai-versions.js';
+import {isFlowDraft, presentResult} from './ai-intent-router.js';
+import {persistedAiDraft, useUndoWindow, viewDraft, type UndoOffer} from './ai-draft-persistence.js';
+import {useKnowledgeDraft, type KnowledgeHost} from './ai-knowledge-draft.js';
+import {matchDiagramPath, useDiagramIntake, type DiagramHost} from './ai-diagram-draft.js';
+
+export {persistedAiDraft};
 
 export type AiDraftStatus = 'idle' | 'prompting' | 'generating' | 'pending' | 'needsInfo' | 'stale' | 'applying' | 'failed';
 
@@ -43,6 +53,15 @@ export type AiDraft = {
   restoreStatus?: AiDraftStatus;
   /** Canvas coordinates for pending create-screens. Survives reload with the draft. Apply sends them as placements. */
   positions?: DraftPositions;
+  /** Server-inferred intent. Knowledge review uses this instead of a flow preview. */
+  intent?: GenerationView['intent'];
+  kind?: GenerationView['kind'];
+  knowledgeDraft?: GenerationView['knowledgeDraft'];
+  scenarioId?: string;
+  /** Original mixed request, kept so Apply can ask to update the details. */
+  remainder?: string;
+  /** Apply waits until the info sheet has reloaded the server copy. */
+  knowledgeHeld?: boolean;
   /**
    * Placements sent with the current client preview.
    * `null` means that preview omitted the field. Absent means the preview was not recorded here.
@@ -53,34 +72,17 @@ export type AiDraft = {
    * `null` means that preview omitted the field. Absent means the preview was not recorded here.
    */
   previewedReplaceId?: string | null;
+  /** PNG or JPEG held on the Ask AI field. Not written into the workspace view. */
+  attachment?: DiagramAttachment;
+  /** Plain sentence for a bad file or a model that cannot see. The chip stays only for the vision error. */
+  attachmentError?: string;
+  /** Confirmed reading. Apply stores it. It is not a flow draft and not a knowledge field. */
+  diagramDraft?: GenerationView['diagramDraft'];
+  /** Background follow-up. The field stays on Undo instead of Stop. */
+  quiet?: boolean;
 };
 
 export type PersistedAiDraft = {jobId: string; prompt: string; previewId?: string; baseRevision?: number; positions?: DraftPositions};
-
-function readPositions(value: unknown): DraftPositions | undefined {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return;
-  const positions: DraftPositions = {};
-  for (const [key, point] of Object.entries(value)) {
-    if (!key || !point || typeof point !== 'object' || Array.isArray(point)) continue;
-    const x = (point as {x?: unknown}).x;
-    const y = (point as {y?: unknown}).y;
-    if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y)) continue;
-    positions[key] = {x: Math.max(0, Math.min(2400, x)), y: Math.max(0, Math.min(1400, y))};
-  }
-  return Object.keys(positions).length ? positions : undefined;
-}
-
-function viewDraft(draft: AiDraft): PersistedAiDraft | null {
-  if (!draft.jobId) return null;
-  const positions = readPositions(draft.positions);
-  return {
-    jobId: draft.jobId,
-    prompt: draft.prompt,
-    ...(draft.previewId ? {previewId: draft.previewId} : {}),
-    ...(typeof draft.baseRevision === 'number' ? {baseRevision: draft.baseRevision} : {}),
-    ...(positions ? {positions} : {}),
-  };
-}
 
 type LoadedWorkspace = Workspace & {view?: Record<string, unknown> | null};
 
@@ -101,27 +103,6 @@ function emptyDraft(prompt = ''): AiDraft {
 function viewWith(view: unknown, patch: Record<string, unknown>) {
   const base = view && typeof view === 'object' && !Array.isArray(view) ? {...view as Record<string, unknown>} : {format: 1};
   return {...base, ...patch};
-}
-
-export function persistedAiDraft(view: Record<string, unknown> | null | undefined): PersistedAiDraft | undefined {
-  const raw = view?.aiDraft;
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
-  const item = raw as Record<string, unknown>;
-  if (typeof item.jobId !== 'string' || !item.jobId || typeof item.prompt !== 'string') return;
-  const positions = readPositions(item.positions);
-  return {
-    jobId: item.jobId,
-    prompt: item.prompt,
-    ...(typeof item.previewId === 'string' ? {previewId: item.previewId} : {}),
-    ...(typeof item.baseRevision === 'number' ? {baseRevision: item.baseRevision} : {}),
-    ...(positions ? {positions} : {}),
-  };
-}
-
-function isFlowDraft(value: unknown): value is FlowDraft {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const draft = value as FlowDraft;
-  return draft.schemaVersion === 1 && draft.mode === 'createScenario' && Array.isArray(draft.screens) && Array.isArray(draft.visits);
 }
 
 function placeScreens(existing: {x: number; y: number}[], count: number) {
@@ -293,85 +274,12 @@ function errorOf(error: unknown, fallback: string): {code: string; message: stri
   return {code: 'REQUEST_FAILED', message: error instanceof Error ? error.message : fallback, retryable: true};
 }
 
-function fromView(current: AiDraft, view: GenerationView, revision: number): AiDraft {
-  const draft = isFlowDraft(view.draft) ? view.draft : current.draft;
-  const preview = view.preview;
-  const baseRevision = preview?.baseRevision ?? current.baseRevision;
-  const revisionStale = baseRevision !== undefined && revision !== baseRevision;
-  const terminal = view.state !== 'running';
-  const incomingPreviewId = view.previewId ?? preview?.previewId;
-  const previewReplaced = !!incomingPreviewId && incomingPreviewId !== current.previewId;
-  let status: AiDraftStatus = current.status;
-  if (view.state === 'running') status = revisionStale ? 'stale' : 'generating';
-  else if (view.state === 'failed') status = 'failed';
-  else if (view.state === 'cancelled') status = 'prompting';
-  else if (revisionStale || (current.status === 'stale' && !preview)) status = 'stale';
-  else if (view.state === 'needsInfo' || (preview && !preview.applicable)) status = 'needsInfo';
-  else status = 'pending';
-  return {
-    ...current,
-    status,
-    jobId: view.state === 'cancelled' ? undefined : view.id,
-    phase: view.state === 'running' ? view.phase : undefined,
-    ...(baseRevision !== undefined ? {baseRevision} : {}),
-    ...(incomingPreviewId ? {previewId: incomingPreviewId} : {}),
-    ...(previewReplaced ? {previewedPlacements: undefined, previewedReplaceId: undefined} : {}),
-    ...(preview ? {
-      applicable: preview.applicable,
-      diagnostics: preview.diagnostics,
-      requiredAssumptionKeys: preview.requiredAssumptionKeys,
-      expiresAt: preview.expiresAt,
-    } : {}),
-    ...(draft ? {draft} : {}),
-    ...(view.inputTokens !== undefined ? {inputTokens: view.inputTokens} : {}),
-    ...(view.outputTokens !== undefined ? {outputTokens: view.outputTokens} : {}),
-    ...(view.cost !== undefined ? {cost: view.cost} : {}),
-    ...(view.model ? {model: view.model} : {}),
-    ...(view.upstreamProvider ? {upstreamProvider: view.upstreamProvider} : {}),
-    ...(view.error ? {error: view.error} : terminal && view.state !== 'failed' ? {error: undefined} : {}),
-    questions: view.state === 'running' ? current.questions : (view.state === 'needsInfo' && view.questions?.length ? view.questions : undefined),
-  };
-}
-
-function isDiagnostic(value: unknown): value is Diagnostic {
-  if (!value || typeof value !== 'object') return false;
-  const item = value as Diagnostic;
-  return typeof item.code === 'string' && typeof item.path === 'string' && typeof item.message === 'string' && Array.isArray(item.blocks) && (item.severity === 'error' || item.severity === 'warning' || item.severity === 'info');
-}
-
-/** Diagnostics may sit on the preview or, for a failed job, directly on the generation. */
-function diagnosticsOn(view: GenerationView) {
-  const extra = (view as GenerationView & {diagnostics?: unknown}).diagnostics;
-  return Array.isArray(extra) ? extra.filter(isDiagnostic) : [];
-}
-
 function overlayRenders(draft: FlowDraft | undefined, canvas: CanvasGraph | undefined) {
   if (!draft) return false;
   const overlay = draftOverlayFor(draft, canvas);
   return overlay.nodes.length > 0 || overlay.existing.length > 0;
 }
 
-/**
- * A review status closes the composer only when the canvas can draw the draft.
- * needsInfo with a non-applicable, non-rendering preview (INVALID_DRAFT) and
- * failed AUTHORING_INVALID / INVALID_AI_OUTPUT stay in the composer with the prompt.
- */
-function presentResult(current: AiDraft, view: GenerationView, revision: number, canvas: CanvasGraph | undefined): AiDraft {
-  const base = fromView(current, view, revision);
-  const diagnostics = base.diagnostics?.length ? base.diagnostics : diagnosticsOn(view);
-  const next = diagnostics.length ? {...base, diagnostics} : base;
-  if (view.state === 'running' || view.state === 'cancelled') return next;
-  if (view.state === 'failed') return {...next, status: 'failed'};
-  if (next.status !== 'pending' && next.status !== 'needsInfo' && next.status !== 'stale') return next;
-  if (overlayRenders(next.draft, canvas)) return next;
-  const blocking = (next.diagnostics ?? []).some(item => item.blocks.includes('apply') || item.severity === 'error');
-  if (!blocking && next.applicable !== false && view.state !== 'needsInfo') return next;
-  return {
-    ...next,
-    status: 'failed',
-    error: next.error ?? {code: 'AUTHORING_INVALID', message: 'The reply didn’t fit TnT’s format, even after one repair.', retryable: false},
-  };
-}
 
 type Callbacks = {
   save: () => Promise<Workspace | undefined>;
@@ -405,6 +313,7 @@ function writeDisclosure(id: string) {
 
 export function useAiDraft(input: Callbacks & {token: string; workspaceId: string; revision: number; running: boolean; canvas: CanvasGraph | undefined; scenarios: {id: string; authoring?: string; pathId?: string}[]; contentKey: string; loadRevision: number; onOpenSettings?: (returnTo?: HTMLElement) => void}) {
   const client = useMemo(() => createAiFlowClient(input.token), [input.token]);
+  const knowledge = useMemo(() => knowledgeClient(input.token), [input.token]);
   const callbacks = useRef<Callbacks>(input);
   callbacks.current = input;
   const [draft, setDraft] = useState<AiDraft>(emptyDraft);
@@ -412,10 +321,16 @@ export function useAiDraft(input: Callbacks & {token: string; workspaceId: strin
   const [submitting, setSubmitting] = useState(false);
   const [provenanceId, setProvenanceId] = useState('');
   const [provenanceName, setProvenanceName] = useState('');
-  const [undoOffer, setUndoOffer] = useState<{receiptId: string; revision: number; workspaceId: string; pops?: number}>();
+  const [undoOffer, setUndoOffer] = useState<UndoOffer>();
   const undoOfferRef = useRef(undoOffer);
   undoOfferRef.current = undoOffer;
   const [undoVisible, setUndoVisible] = useState(false);
+  const [mixedFollowUp, setMixedFollowUp] = useState('');
+  const partsRef = useRef<(KnowledgeHost & DiagramHost) | null>(null);
+  const {
+    knowledgeNotice, setKnowledgeNotice, knowledgePulse, setKnowledgePulse, knowledgeFreshness, setKnowledgeFreshness, knowledgeServerContext, setKnowledgeServerContext,
+    confirmKnowledge, acknowledgeKnowledgeServer, undoKnowledge,
+  } = useKnowledgeDraft(partsRef);
   const [versionState, setVersionState] = useState<AiVersionsState>({format: 1, flows: {}});
   const versionStateRef = useRef(versionState);
   versionStateRef.current = versionState;
@@ -450,6 +365,11 @@ export function useAiDraft(input: Callbacks & {token: string; workspaceId: strin
   const memory = useRef(new Map<string, AiDraft>());
   const workspaceRef = useRef(input.workspaceId);
   const pendingAnswers = useRef<{key: string; answer: string}[] | undefined>(undefined);
+  const pendingAuthorPath = useRef<string | undefined>(undefined);
+  const diagram = useDiagramIntake(partsRef);
+  const diagramPaths = diagram.paths;
+  /** Bumped to drop a scheduled "create a scenario?" ask. */
+  const scenarioAsk = diagram.askToken;
   /** Revision written by the current refine's own save. That bump must not mark the kept draft stale. */
   const ownSaveRevision = useRef<number | undefined>(undefined);
   /** Server preview id we already tried to re-preview with drawn positions. Stops a failed sync from looping. */
@@ -482,8 +402,9 @@ export function useAiDraft(input: Callbacks & {token: string; workspaceId: strin
   }, [draft.jobId, draft.prompt, draft.previewId, draft.baseRevision, draft.status, draft.workspaceId, input.workspaceId, positionKey]);
 
   useEffect(() => {
-    if (reviewing && showOverlay) setOpen(false);
-  }, [reviewing, showOverlay]);
+    const askBack = draft.status === 'needsInfo' && !!draft.questions?.length && !draft.draft;
+    if (reviewing && (showOverlay || !!draft.knowledgeDraft || askBack || !!draft.diagramDraft)) setOpen(false);
+  }, [reviewing, showOverlay, draft.knowledgeDraft, draft.diagramDraft, draft.status, draft.questions, draft.draft]);
 
   useEffect(() => {
     if ((draft.status !== 'pending' && draft.status !== 'needsInfo') || draft.refining) return;
@@ -523,13 +444,14 @@ export function useAiDraft(input: Callbacks & {token: string; workspaceId: strin
         failRefine(draftRef.current.prompt, view.error ?? {code: 'REQUEST_FAILED', message: 'Couldn’t generate.', retryable: false});
         return;
       }
+      if (view.diagramDraft?.paths) diagram.rememberPaths(view.diagramDraft.paths);
       setDraft(current => {
         if (current.jobId !== id) return current;
         if (current.status !== 'generating' && current.status !== 'stale') return current;
-        const next = presentResult(current, view, revisionRef.current, canvasRef.current);
+        const next = presentResult(current, view, revisionRef.current, canvasRef.current, overlayRenders);
         if (view.state !== 'running') {
           if (next.baseRevision === revisionRef.current) ownSaveRevision.current = undefined;
-          return {...next, refining: false, restoreStatus: undefined, previousJobId: undefined};
+          return {...next, refining: false, restoreStatus: undefined, previousJobId: undefined, quiet: undefined};
         }
         return next;
       });
@@ -604,7 +526,8 @@ export function useAiDraft(input: Callbacks & {token: string; workspaceId: strin
           await repreview(view.draft, revision, currentId, false);
           return;
         }
-        setDraft(current => current.jobId === stored.jobId ? presentResult({...current, prompt: stored.prompt, workspaceId: currentId}, view, revision, canvasRef.current) : current);
+        if (view.diagramDraft?.paths) diagram.rememberPaths(view.diagramDraft.paths);
+        setDraft(current => current.jobId === stored.jobId ? presentResult({...current, prompt: stored.prompt, workspaceId: currentId}, view, revision, canvasRef.current, overlayRenders) : current);
       } catch (error) {
         if (cancelled || hydrateToken.current !== token || jobGuard.current !== stored.jobId) return;
         setDraft(current => current.jobId === stored.jobId ? {...current, status: 'failed', prompt: stored.prompt, error: errorOf(error, 'The draft could not be restored.')} : current);
@@ -627,16 +550,7 @@ export function useAiDraft(input: Callbacks & {token: string; workspaceId: strin
     }
   }, [input.contentKey, provenanceId]);
 
-  useEffect(() => {
-    setUndoOffer(current => current && input.revision !== current.revision ? undefined : current);
-  }, [input.revision]);
-
-  useEffect(() => {
-    if (!undoOffer) { setUndoVisible(false); return; }
-    setUndoVisible(true);
-    const timer = setTimeout(() => setUndoVisible(false), UNDO_WINDOW_MS);
-    return () => clearTimeout(timer);
-  }, [undoOffer]);
+  useUndoWindow(undoOffer, input.revision, setUndoOffer, setUndoVisible);
 
   useEffect(() => {
     const next = readAiVersions(callbacks.current.readView());
@@ -709,7 +623,8 @@ export function useAiDraft(input: Callbacks & {token: string; workspaceId: strin
    */
   function failRefine(text: string, error?: AiDraft['error'], notice?: string) {
     const current = draftRef.current;
-    if (!current.refining || !current.draft || !current.restoreStatus || !REVIEW.includes(current.restoreStatus)) return false;
+    const canRestore = !!current.draft || !!current.knowledgeDraft || !!current.questions?.length;
+    if (!current.refining || !canRestore || !current.restoreStatus || !REVIEW.includes(current.restoreStatus)) return false;
     pendingAnswers.current = undefined;
     const jobId = current.previousJobId ?? current.jobId;
     const draft = current.draft;
@@ -717,9 +632,9 @@ export function useAiDraft(input: Callbacks & {token: string; workspaceId: strin
     const workspaceId = current.workspaceId || input.workspaceId;
     jobGuard.current = jobId;
     const target = ownSaveRevision.current ?? revisionRef.current;
-    const mismatch = current.baseRevision !== target;
+    const mismatch = !!draft && current.baseRevision !== target;
     setOpen(false);
-    if (!mismatch || !workspaceId || !jobId) {
+    if (!mismatch || !workspaceId || !jobId || !draft) {
       if (ownSaveRevision.current === target) ownSaveRevision.current = undefined;
       setDraft({
         ...current,
@@ -788,19 +703,35 @@ export function useAiDraft(input: Callbacks & {token: string; workspaceId: strin
     }
   }
 
-  async function generate(prompt = draftRef.current.prompt) {
+  async function generate(prompt = draftRef.current.prompt, options?: {quiet?: boolean}) {
+    const quiet = options?.quiet === true;
     const text = prompt.trim();
-    if (!text || text.length > PROMPT_CHAR_LIMIT || submitting || opLock.current) return;
+    const attached = draftRef.current.refining ? undefined : draftRef.current.attachment;
+    if ((!text && !attached) || text.length > PROMPT_CHAR_LIMIT || submitting || opLock.current) return;
+    if (!quiet) scenarioAsk.current += 1;
     closeVersions();
+    setMixedFollowUp('');
+    setKnowledgeNotice('');
     opLock.current = true;
     const refining = !!draftRef.current.refining;
     const previousJobId = refining ? (draftRef.current.previousJobId ?? draftRef.current.jobId) : undefined;
     const restoreStatus = refining ? draftRef.current.restoreStatus : undefined;
     const answers = refining ? pendingAnswers.current : undefined;
-    setSubmitting(true);
-    setOpen(true);
-    setDisclosure(null);
-    setDraft(current => ({...current, status: refining ? current.status : 'prompting', prompt: text, error: undefined, notice: undefined}));
+    const authorPath = refining ? pendingAuthorPath.current : undefined;
+    if (!quiet) {
+      setSubmitting(true);
+      setOpen(true);
+      setDisclosure(null);
+    }
+    setDraft(current => ({
+      ...current,
+      status: quiet ? 'generating' : (refining ? current.status : 'prompting'),
+      quiet: quiet || undefined,
+      prompt: quiet ? current.prompt : text,
+      error: undefined,
+      notice: undefined,
+      attachmentError: undefined,
+    }));
     try {
       let settings: AiPublicConfig;
       try {
@@ -813,16 +744,20 @@ export function useAiDraft(input: Callbacks & {token: string; workspaceId: strin
         return;
       }
       const provider = settings.selected;
-      const entry = settings.providers[provider];
-      const model = entry?.model?.trim() || '';
-      if (!entry?.configured || !model) {
-        const failure = {code: 'AI_NOT_CONFIGURED' as const, message: 'Add an API key and model in AI settings. Your text is kept here.', retryable: false};
+      const entry = provider === 'copilot' ? undefined : settings.providers[provider];
+      const model = provider === 'copilot' ? (settings.providers.copilot?.model?.trim() || 'auto') : (entry?.model?.trim() || '');
+      const keyedReady = !!entry && 'configured' in entry && entry.configured && !!model;
+      if (provider !== 'copilot' && !keyedReady) {
+        const failure = {code: 'AI_NOT_CONFIGURED' as const, message: 'Choose a provider and model in AI settings. Your text is kept here.', retryable: false};
         if (!failRefine(text, failure)) setDraft(current => ({...current, status: 'prompting', prompt: text, refining, error: failure}));
         return;
       }
-      const share = disclosureToken(provider, entry.baseUrl);
-      if (!readDisclosure().has(share) && !acked.current.has(share)) {
+      const baseShare = disclosureToken(provider, entry?.baseUrl);
+      const share = baseShare + (attached ? '\nimage' : '');
+      if (!refining && !readDisclosure().has(share) && !acked.current.has(share)) {
+        setOpen(true);
         setDisclosure(share);
+        setDraft(current => ({...current, status: 'prompting', quiet: undefined, prompt: text}));
         return;
       }
       let saved: Workspace | undefined;
@@ -847,13 +782,17 @@ export function useAiDraft(input: Callbacks & {token: string; workspaceId: strin
           prompt: text,
           ...(previousJobId ? {previousJobId} : {}),
           ...(answers?.length ? {answers} : {}),
+          ...(attached ? {image: {mimeType: attached.mimeType, data: attached.data}} : {}),
+          ...(authorPath ? {authorPath} : {}),
         });
         pendingAnswers.current = undefined;
+        pendingAuthorPath.current = undefined;
         jobGuard.current = started.id;
         setDraft(current => ({
           ...current,
           status: 'generating',
-          prompt: text,
+          quiet: quiet || undefined,
+          prompt: quiet ? current.prompt : text,
           jobId: started.id,
           workspaceId: saved?.id,
           ...(refining ? {} : {baseRevision}),
@@ -863,13 +802,23 @@ export function useAiDraft(input: Callbacks & {token: string; workspaceId: strin
           ...(refining && restoreStatus ? {restoreStatus} : {restoreStatus: undefined}),
           draft: refining ? current.draft : undefined,
           questions: refining ? current.questions : undefined,
+          knowledgeDraft: refining ? current.knowledgeDraft : undefined,
+          intent: refining ? current.intent : undefined,
+          remainder: refining ? current.remainder : undefined,
+          knowledgeHeld: refining ? current.knowledgeHeld : false,
+          diagramDraft: refining ? current.diagramDraft : undefined,
           error: started.error,
           notice: undefined,
         }));
       } catch (error) {
         jobGuard.current = undefined;
         const failure = errorOf(error, 'Couldn’t generate.');
-        if (!failRefine(text, failure)) setDraft(current => ({...current, status: 'failed', prompt: text, draft: current.draft, error: failure}));
+        const line = plainDiagramError(failure.code, failure.message);
+        if (line && line !== CANT_READ_IMAGES) {
+          if (!failRefine(text)) setDraft(current => ({...current, status: 'prompting', prompt: text, attachment: undefined, attachmentError: line, error: undefined, quiet: undefined}));
+          return;
+        }
+        if (!failRefine(text, failure)) setDraft(current => ({...current, status: 'failed', prompt: text, draft: current.draft, error: failure, attachmentError: line, quiet: undefined}));
       }
     } finally {
       opLock.current = false;
@@ -881,6 +830,11 @@ export function useAiDraft(input: Callbacks & {token: string; workspaceId: strin
     if (!disclosure) return;
     writeDisclosure(disclosure);
     acked.current.add(disclosure);
+    const base = disclosure.endsWith('\nimage') ? disclosure.slice(0, -'\nimage'.length) : '';
+    if (base) {
+      writeDisclosure(base);
+      acked.current.add(base);
+    }
     setDisclosure(null);
     void generate(draftRef.current.prompt);
   }
@@ -1003,7 +957,8 @@ export function useAiDraft(input: Callbacks & {token: string; workspaceId: strin
   function beginRefine(text: string, answers?: {key: string; answer: string}[]) {
     const current = draftRef.current;
     const workspaceId = current.workspaceId || input.workspaceId;
-    if (!current.draft || !current.jobId || !workspaceId || !REVIEW.includes(current.status)) return;
+    const knowledgeTurn = !current.draft && (!!current.knowledgeDraft || !!current.questions?.length);
+    if ((!current.draft && !knowledgeTurn) || !current.jobId || !workspaceId || !REVIEW.includes(current.status)) return;
     pendingAnswers.current = answers?.length ? answers : undefined;
     const next: AiDraft = {
       ...current,
@@ -1031,11 +986,21 @@ export function useAiDraft(input: Callbacks & {token: string; workspaceId: strin
     const text = value.trim();
     if (!text || text.length > ANSWER_CHAR_LIMIT) return;
     if (!draftRef.current.questions?.some(item => item.key === key)) return;
+    const named = text === 'The path I named' ? '' : text;
+    pendingAuthorPath.current = named ? matchDiagramPath(diagramPaths.current, named) : undefined;
     beginRefine(text, [{key, answer: text}]);
   }
 
   async function confirm() {
     const current = draftRef.current;
+    if (current.diagramDraft && !current.draft) {
+      await diagram.confirmDiagram();
+      return;
+    }
+    if (current.knowledgeDraft && !current.draft) {
+      await confirmKnowledge();
+      return;
+    }
     if (restoreLock.current || confirmReason(current, input.running) || !current.previewId || current.baseRevision === undefined || !input.workspaceId) return;
     const workspaceId = input.workspaceId;
     let previewId = current.previewId;
@@ -1123,6 +1088,7 @@ export function useAiDraft(input: Callbacks & {token: string; workspaceId: strin
       setDraft(emptyDraft());
       setOpen(false);
       setProvenanceId(applied.scenarioId);
+      if (current.intent === 'mixed' && current.remainder) setMixedFollowUp(current.remainder);
       if (applied.receiptId) setUndoOffer({receiptId: applied.receiptId, revision: applied.revision, workspaceId: applied.workspaceId});
     } catch (error) {
       setDraft(existing => ({...existing, status: 'failed', error: errorOf(error, 'The workspace could not be reloaded after confirm.')}));
@@ -1130,7 +1096,20 @@ export function useAiDraft(input: Callbacks & {token: string; workspaceId: strin
   }
 
   async function undoApply() {
-    if (!undoOfferRef.current) return;
+    scenarioAsk.current += 1;
+    const quietJob = draftRef.current.quiet ? draftRef.current.jobId : undefined;
+    if (quietJob) {
+      jobGuard.current = undefined;
+      setDraft(emptyDraft());
+      setOpen(false);
+      void client.cancelGeneration(quietJob);
+    }
+    const offer = undoOfferRef.current;
+    if (!offer) return;
+    if (offer.knowledge) {
+      await undoKnowledge(offer);
+      return;
+    }
     await restoreUndo(false);
   }
 
@@ -1150,8 +1129,9 @@ export function useAiDraft(input: Callbacks & {token: string; workspaceId: strin
     }
     jobGuard.current = undefined;
     pendingAnswers.current = undefined;
+    pendingAuthorPath.current = undefined;
     clearPersisted();
-    setDraft({...emptyDraft(prompt), status: 'prompting', notice: 'Cancelled. Nothing was changed.'});
+    setDraft({...emptyDraft(prompt), status: 'prompting', notice: 'Cancelled. Nothing was changed.', attachment: current.attachment});
     setOpen(true);
     if (id && inflight) {
       try { await client.cancelGeneration(id); }
@@ -1165,8 +1145,12 @@ export function useAiDraft(input: Callbacks & {token: string; workspaceId: strin
     const stillRunning = current.status === 'generating' || (current.status === 'stale' && !!current.phase);
     jobGuard.current = undefined;
     pendingAnswers.current = undefined;
+    pendingAuthorPath.current = undefined;
+    scenarioAsk.current += 1;
     memory.current.delete(input.workspaceId);
     clearPersisted();
+    setKnowledgeNotice('');
+    setKnowledgeServerContext(null);
     setDraft(emptyDraft());
     setOpen(false);
     if (id && stillRunning) {
@@ -1349,6 +1333,25 @@ export function useAiDraft(input: Callbacks & {token: string; workspaceId: strin
     viewingLabel: 'Viewing · ' + relativeVersionTime(previewing.createdAt),
     projection: previewing.projection,
   } : undefined;
+  partsRef.current = {
+    running: input.running,
+    workspaceId: input.workspaceId,
+    knowledge,
+    draftRef,
+    revisionRef,
+    idempotency,
+    jobGuard,
+    memory,
+    clearPersisted,
+    setDraft,
+    setOpen,
+    setUndoOffer,
+    setUndoVisible,
+    emptyDraft,
+    setKnowledgeNotice,
+    setKnowledgePulse,
+    generate,
+  };
   const reason = confirmReason(draft, input.running);
   const provider = config?.selected ?? 'openrouter';
   return {
@@ -1356,8 +1359,22 @@ export function useAiDraft(input: Callbacks & {token: string; workspaceId: strin
     config, provider,
     disclosure, continueDisclosure, dismissDisclosure,
     setPrompt: (prompt: string) => setDraft(current => ({...current, prompt})),
+    setAttachment: (attachment: DiagramAttachment) => setDraft(current => ({...current, attachment, attachmentError: undefined, status: current.status === 'idle' ? 'prompting' : current.status})),
+    rejectAttachment: (message: string) => setDraft(current => ({...current, attachment: undefined, attachmentError: message, error: undefined, status: current.status === 'idle' ? 'prompting' : current.status})),
+    clearAttachment: () => setDraft(current => ({...current, attachment: undefined, attachmentError: current.attachmentError === CANT_READ_IMAGES ? undefined : current.attachmentError})),
     openPanel, closePanel, generate, refresh, ask, answer, confirm, undoApply, cancel, discard, refine,
     placeDraft, moveDraft,
+    knowledgeOffer: draft.knowledgeDraft && draft.jobId && draft.scenarioId && (draft.status === 'pending' || draft.status === 'applying')
+      ? {jobId: draft.jobId, scenarioId: draft.scenarioId, draft: draft.knowledgeDraft} satisfies KnowledgeDraftOffer
+      : undefined,
+    knowledgePulse, knowledgeFreshness, knowledgeServerContext, acknowledgeKnowledgeServer, knowledgeNotice,
+    mixedFollowUp,
+    updateDetails() {
+      const text = mixedFollowUp.trim();
+      setMixedFollowUp('');
+      if (text) void generate(text);
+    },
+    skipDetails() { setMixedFollowUp(''); },
     openSettings: (returnTo?: HTMLElement) => openSettingsRef.current?.(returnTo),
     versionsOpen, versionPreview, versionCount: listed.length,
     sheetVersions: [...listed].reverse(), nowVersionId: nowVersion?.id, selectedVersionId: selectedVersion?.id,
@@ -1368,6 +1385,18 @@ export function useAiDraft(input: Callbacks & {token: string; workspaceId: strin
 }
 
 export function confirmReason(draft: AiDraft, running: boolean) {
+  if (draft.questions?.length && !draft.draft && !draft.knowledgeDraft && !draft.diagramDraft) return undefined;
+  if (draft.diagramDraft && !draft.draft) {
+    if (draft.status === 'applying') return 'Apply is unavailable while the draft is being added.';
+    if (running) return 'Apply is unavailable while a run is active.';
+    if (!draft.jobId || !draft.scenarioId) return 'Apply is unavailable until a draft is ready.';
+    return undefined;
+  }
+  if (draft.knowledgeDraft && !draft.draft) {
+    if (draft.status === 'applying') return 'Apply is unavailable while the draft is being added.';
+    if (running) return 'Apply is unavailable while a run is active.';
+    return undefined;
+  }
   if (!REVIEW.includes(draft.status) && draft.status !== 'failed') return undefined;
   if (draft.status === 'applying') return 'Apply is unavailable while the draft is being added.';
   if (running) return 'Apply is unavailable while a run is active.';
@@ -1380,22 +1409,23 @@ export type AiDraftControl = ReturnType<typeof useAiDraft>;
 
 export function AiFlow({control}: {control: AiDraftControl}) {
   const {draft, open, submitting, provenanceId, provenanceName} = control;
-  const generating = draft.status === 'generating' || submitting;
+  const generating = (draft.status === 'generating' || submitting) && !draft.quiet;
   const failed = draft.status === 'failed';
   const refining = !!draft.refining;
   const fieldRef = useRef<HTMLTextAreaElement>(null);
-  const escFocus = useRef(false);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const dragDepth = useRef(0);
   const errorId = useId();
   const [live, setLive] = useState('');
   const [collapsed, setCollapsed] = useState(false);
-  const [focused, setFocused] = useState(false);
+  const [setupNeeded, setSetupNeeded] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
   const count = draft.prompt.length;
   const over = count > PROMPT_CHAR_LIMIT;
-  const entry = control.config?.providers?.[control.provider];
-  const savedModel = entry?.model ?? '';
-  const configured = !control.config || (!!entry?.configured && !!savedModel.trim());
+  const rawEntry = control.provider === 'copilot' ? undefined : control.config?.providers?.[control.provider];
+  const entry = rawEntry && 'configured' in rawEntry ? rawEntry : undefined;
+  const configured = !control.config || control.provider === 'copilot' || (!!entry?.configured && !!entry.model?.trim());
   const busy = generating || draft.status === 'applying';
-  const kind = retryKind(draft.error?.code);
   const neutral = draft.error?.code === 'CANCELLED' || draft.error?.code === 'INTERRUPTED' || (!draft.error && !!draft.notice);
 
   useEffect(() => {
@@ -1405,12 +1435,20 @@ export function AiFlow({control}: {control: AiDraftControl}) {
   }, [generating, refining, submitting, draft.status, draft.phase]);
 
   useEffect(() => {
-    if (draft.error && !neutral) setLive(errorCopy(draft.error.code, draft.error.message, draft.model));
-  }, [draft.error, draft.model, neutral]);
+    if (draft.error && !neutral) setLive(aiErrorText(aiErrorView(draft.error.code, draft.error.message, draft.model, control.provider)));
+  }, [draft.error, draft.model, neutral, control.provider]);
 
   useEffect(() => {
-    if (generating || refining || control.disclosure || draft.error) setCollapsed(false);
-  }, [generating, refining, control.disclosure, draft.error]);
+    if (control.disclosure || draft.error || draft.notice) setCollapsed(false);
+  }, [control.disclosure, draft.error, draft.notice]);
+  useEffect(() => {
+    // Tests open AI settings after the model line is gone. No effect unless a test set the hook.
+    const hooks = (globalThis as {__tntTestHooks?: {openAiSettings?: (returnTo?: HTMLElement) => void}}).__tntTestHooks;
+    if (!hooks) return;
+    const open = (returnTo?: HTMLElement) => control.openSettings(returnTo);
+    hooks.openAiSettings = open;
+    return () => { if (hooks.openAiSettings === open) delete hooks.openAiSettings; };
+  });
 
   useLayoutEffect(() => {
     const node = fieldRef.current;
@@ -1422,10 +1460,7 @@ export function AiFlow({control}: {control: AiDraftControl}) {
   function collapsePanel() {
     setCollapsed(true);
     const field = fieldRef.current;
-    if (field && document.activeElement !== field) {
-      escFocus.current = true;
-      field.focus();
-    }
+    if (field && document.activeElement !== field) field.focus();
   }
 
   function onPanelKeyDown(event: KeyboardEvent<HTMLElement>) {
@@ -1441,8 +1476,8 @@ export function AiFlow({control}: {control: AiDraftControl}) {
     if (event.key === 'Escape') { onPanelKeyDown(event); return; }
     if (event.key !== 'Enter' || event.shiftKey || control.disclosure) return;
     event.preventDefault();
-    if (!draft.prompt.trim() || busy || over) return;
-    if (!configured) { setCollapsed(false); return; }
+    if ((!draft.prompt.trim() && !draft.attachment) || busy || over) return;
+    if (!configured) { setSetupNeeded(true); setCollapsed(false); return; }
     void control.generate();
   }
 
@@ -1450,9 +1485,16 @@ export function AiFlow({control}: {control: AiDraftControl}) {
   const undoRef = useRef<HTMLButtonElement>(null);
   const askRef = useRef<HTMLInputElement>(null);
   const sheetWasOpen = useRef(control.versionsOpen);
-  const copy = draft.error ? errorCopy(draft.error.code, draft.error.message, control.config?.providers?.[control.provider]?.model || draft.model) : draft.notice;
+  const copy = !draft.error ? draft.notice : neutral ? noticeCopy(draft.error.code, draft.error.message) : undefined;
+  const diagramLine = draft.attachmentError || (draft.error ? plainDiagramError(draft.error.code, draft.error.message) : undefined);
+  const panelError = diagramLine ? undefined : !neutral && draft.error
+    ? aiErrorView(draft.error.code, draft.error.message, modelOf(control.config, control.provider) || draft.model, control.provider)
+    : setupNeeded && !configured ? aiErrorView('AI_NOT_CONFIGURED', '', undefined, control.provider) : undefined;
   const composerIssues = (draft.diagnostics ?? []).filter(item => item.blocks.includes('apply') || item.severity === 'error');
-  const draftOpen = REVIEW.includes(draft.status) && !refining && !!draft.draft;
+  const knowledgeOpen = !!draft.knowledgeDraft && (draft.status === 'pending' || draft.status === 'applying');
+  const diagramOpen = !!draft.diagramDraft && (draft.status === 'pending' || draft.status === 'applying') && !refining;
+  const askOpen = draft.status === 'needsInfo' && !!draft.questions?.length && !draft.draft && !refining;
+  const draftOpen = (REVIEW.includes(draft.status) && !refining && !!draft.draft) || knowledgeOpen || askOpen || diagramOpen;
   const mode = capsuleMode({draftOpen, undoVisible: control.undoVisible, versionCount: control.versionCount});
   function focusCapsule() {
     const target = versionsRef.current ?? undoRef.current ?? askRef.current ?? fieldRef.current;
@@ -1468,46 +1510,109 @@ export function AiFlow({control}: {control: AiDraftControl}) {
     sheetWasOpen.current = control.versionsOpen;
     if (wasOpen && !control.versionsOpen && sidePanels.open !== 'nodeDetails') focusCapsule();
   }, [control.versionsOpen, sidePanels.open]);
-  useEffect(() => {
-    if (mode !== 'idle' && !open && !refining) setFocused(false);
-  }, [mode, open, refining]);
-  const composer = mode === 'idle' || open || refining || generating;
-  const showPanel = composer && (generating || refining || !!control.disclosure || (!collapsed && (focused || count > 0 || open || !!draft.error || (failed && !neutral))));
+  const nearLimit = count >= PROMPT_COUNTER_AT;
+  const hasIssues = failed && composerIssues.length > 0;
+  const showPanel = !collapsed && (!!control.disclosure || (!generating && (!!copy || !!panelError || hasIssues || nearLimit || (setupNeeded && !configured))));
+  const progressText = refining ? 'Refining…' : PHASE_LABEL[draft.phase ?? 'model'];
   return <>
   <div className="ai-flow" data-testid="ai-flow" data-ai-status={draft.status}>
     <p className="sr-only" aria-live="polite" data-testid="ai-live">{live}</p>
+    {generating && <div className="sr-only" role="progressbar" aria-valuetext={progressText} aria-label={refining ? 'Refining draft' : 'Generating flow'} />}
     {draft.status === 'stale' && <p className="ai-muted">The workspace changed since this draft was prepared. <button type="button" className="ai-text" data-testid="ai-refresh" onClick={() => void control.refresh()}>Refresh</button></p>}
-    {provenanceId && <p className="ai-provenance" data-testid="ai-provenance">Applied as “{provenanceName || 'this flow'}” · not run yet</p>}
-    {showPanel && <section className={'ai-panel' + (failed && !neutral ? ' is-error' : '') + (generating ? ' is-busy' : '') + (over ? ' is-over' : '')} aria-label={refining ? 'Refine draft' : 'AI flow'} aria-busy={busy || undefined} onKeyDown={onPanelKeyDown} onMouseDown={event => { const target = event.target instanceof Element ? event.target : null; if (target?.closest('a')) return; event.preventDefault(); }}>
+    {provenanceId && !control.mixedFollowUp && <p className="ai-provenance" data-testid="ai-provenance">Applied as “{provenanceName || 'this flow'}” · not run yet</p>}
+    {showPanel && <section className={'ai-panel' + (failed && !neutral ? ' is-error' : '') + (over ? ' is-over' : '')} aria-label={refining ? 'Refine draft' : 'AI flow'} aria-busy={busy || undefined} onKeyDown={onPanelKeyDown} onMouseDown={event => { const target = event.target instanceof Element ? event.target : null; if (target?.closest('a')) return; event.preventDefault(); }}>
       <div className="ai-panel-bar">
-        <h3 className="ai-draft-heading">{refining ? 'Refine draft' : 'Describe a flow'}</h3>
         <button type="button" className="ai-text" aria-label="Close" onClick={() => { if (generating) return; control.closePanel(); collapsePanel(); }}>✕</button>
-      </div>
-      {control.disclosure ? <><p className="ai-prompt-preview">{draft.prompt}</p><Disclosure control={control} /></> : <>
-        <p className="ai-hint">Enter generates · Shift+Enter new line · Esc closes</p>
-        {count >= PROMPT_COUNTER_AT && <p className={over ? 'ai-error' : 'ai-muted'} data-testid="ai-char-count">{over ? (count - PROMPT_CHAR_LIMIT) + ' characters over the limit. Shorten the text to generate. Nothing is trimmed for you.' : count.toLocaleString('en-US') + ' / ' + PROMPT_CHAR_LIMIT.toLocaleString('en-US')}</p>}
-        {generating && <div className="ai-progress" role="progressbar" aria-valuetext={refining ? 'Refining…' : PHASE_LABEL[draft.phase ?? 'model']} aria-label={refining ? 'Refining draft' : 'Generating flow'} />}
-        {generating && <p className="ai-status" aria-live="polite"><span className="ai-spinner" aria-hidden="true" /> {refining ? 'Refining…' : 'Generating flow…'} <span className="ai-muted" data-testid="ai-progress-model">{providerLabel(control.provider, savedModel || draft.model)}</span></p>}
-        {!configured && <p className="ai-error" role="alert" data-testid="ai-error">✕ AI isn’t set up <span className="ai-muted">Add an API key and model in AI settings. Your text is kept here.</span></p>}
-        {copy && <p id={errorId} className={neutral ? 'ai-muted' : 'ai-error'} role={neutral ? 'status' : 'alert'} data-testid={draft.error && !neutral ? 'ai-error' : 'ai-notice'}>{neutral ? '' : '✕ '}{copy}</p>}
-        {failed && !!composerIssues.length && <ol className="ai-issues" data-testid="ai-composer-issues">{composerIssues.map((item, index) => <li key={item.path + item.code + index}><span className="ai-issue-no">{index + 1}</span> {item.message}</li>)}</ol>}
-        {draft.error?.code === 'CREDITS_REQUIRED' && <p><a href="https://openrouter.ai/settings/credits" target="_blank" rel="noreferrer">Open OpenRouter account</a></p>}
-        {draft.error?.code === 'AUTH_FAILED' && <p><a href="https://openrouter.ai/keys" target="_blank" rel="noreferrer">Open OpenRouter keys</a></p>}
-        <SavedModelLine control={control} />
-        <div className="ai-actions">
-          {generating ? <button type="button" className="ai-text" data-testid="ai-cancel" onClick={() => void control.cancel()}>Cancel</button>
-            : kind === 'retry' || kind === 'network' ? <button type="button" className="ai-text" data-testid="ai-retry" onClick={() => void control.generate()}>{kind === 'network' ? 'Retry · may send another request' : 'Retry'}</button>
-            : kind === 'settings' || !configured ? <button type="button" className="ai-text" data-testid="ai-open-settings" onClick={event => { control.openPanel(); control.openSettings(event.currentTarget); }}>Open AI settings</button>
-            : kind === 'refine' ? <button type="button" className="ai-text" data-testid="ai-refine" onClick={() => control.refine()}>Refine</button>
-            : kind === 'refresh' ? <button type="button" className="ai-text" data-testid="ai-retry" onClick={() => void control.generate()}>Refresh and generate again</button>
-            : <button type="button" className="ai-text" data-testid="ai-generate" disabled={!draft.prompt.trim() || busy || over || !configured} onClick={() => void control.generate()}>✦ Generate</button>}
+        <div className="ai-panel-body">
+        {control.disclosure ? <><p className="ai-prompt-preview">{draft.prompt}</p><Disclosure control={control} diagram={control.disclosure.includes('\nimage')} /></> : <>
+          {nearLimit && <p className={over ? 'ai-error' : 'ai-muted'} data-testid="ai-char-count">{over ? (count - PROMPT_CHAR_LIMIT) + ' characters over the limit. Shorten the text to generate. Nothing is trimmed for you.' : count.toLocaleString('en-US') + ' / ' + PROMPT_CHAR_LIMIT.toLocaleString('en-US')}</p>}
+          {copy && <p id={errorId} className="ai-muted" role="status" data-testid="ai-notice">{copy}</p>}
+          {panelError && <AiErrorState id={errorId} view={panelError} onGenerate={() => void control.generate()} onRefine={() => control.refine()} onSettings={target => { control.openPanel(); control.openSettings(target); }} />}
+          {failed && !!composerIssues.length && <ol className="ai-issues" data-testid="ai-composer-issues">{composerIssues.map((item, index) => <li key={item.path + item.code + index}><span className="ai-issue-no">{index + 1}</span> {item.message}</li>)}</ol>}
+        </>}
         </div>
-      </>}
+      </div>
     </section>}
-    {mode === 'draft' ? <AiCapsule control={control} askRef={askRef} /> : mode !== 'idle' && !open ? <HistoryCapsule control={control} mode={mode} versionsRef={versionsRef} undoRef={undoRef} askRef={askRef} /> : <div className="ai-flow-field"><textarea ref={fieldRef} className="ai-flow-input" data-testid="ai-flow-field" rows={1} aria-label="Describe a flow" placeholder="✦ Describe a flow" value={draft.prompt} readOnly={generating} aria-invalid={over || (failed && !neutral) || undefined} aria-describedby={showPanel && copy ? errorId : undefined} onChange={event => { setCollapsed(false); control.setPrompt(event.target.value); }} onFocus={() => { setFocused(true); if (escFocus.current) { escFocus.current = false; return; } setCollapsed(false); }} onBlur={() => setFocused(false)} onKeyDown={onFieldKeyDown} /></div>}
+    {diagramLine && <p className="ai-diagram-error" role="alert" data-testid="ai-diagram-error">{diagramLine}</p>}
+    {diagramOpen && draft.diagramDraft && <DiagramCard mermaid={draft.diagramDraft.mermaid} />}
+    {mode === 'draft' ? <AiCapsule control={control} askRef={askRef} /> : control.mixedFollowUp && !generating && !open ? <FollowUpCapsule control={control} versionsRef={versionsRef} undoRef={undoRef} askRef={askRef} /> : mode !== 'idle' && !open ? <HistoryCapsule control={control} mode={mode} versionsRef={versionsRef} undoRef={undoRef} askRef={askRef} /> : <DiagramComposer control={control} fieldRef={fieldRef} fileRef={fileRef} dragDepth={dragDepth} dragOver={dragOver} setDragOver={setDragOver} generating={generating} busy={busy} over={over} configured={configured} failed={failed} neutral={neutral} errorId={errorId} showDescribed={!!(showPanel && (copy || panelError))} onKeyDown={onFieldKeyDown} onPrompt={value => { if (value.length >= PROMPT_COUNTER_AT) setCollapsed(false); control.setPrompt(value); }} />}
+    {!!control.knowledgeNotice && <p className="ai-knowledge-note" role="alert" data-testid="ai-knowledge-note">{control.knowledgeNotice}</p>}
   </div>
   {control.versionsOpen && !!control.sheetVersions.length && createPortal(<VersionsSheet versions={control.sheetVersions} nowId={control.nowVersionId} selectedId={control.selectedVersionId} onSelect={control.selectVersion} onClose={closeVersions} onKeepCurrent={control.keepCurrent} onRestore={() => { const id = control.selectedVersionId; if (id) void control.restore(id); }} restoreDisabled={!!control.restoreReason} restoreNote={control.restoreReason} restoreError={control.restoreError} />, document.body)}
   </>;
+}
+
+function DiagramComposer({control, fieldRef, fileRef, dragDepth, dragOver, setDragOver, generating, busy, over, configured, failed, neutral, errorId, showDescribed, onKeyDown, onPrompt}: {
+  control: AiDraftControl;
+  fieldRef: {current: HTMLTextAreaElement | null};
+  fileRef: {current: HTMLInputElement | null};
+  dragDepth: {current: number};
+  dragOver: boolean;
+  setDragOver: (value: boolean) => void;
+  generating: boolean;
+  busy: boolean;
+  over: boolean;
+  configured: boolean;
+  failed: boolean;
+  neutral: boolean;
+  errorId: string;
+  showDescribed: boolean;
+  onKeyDown: (event: KeyboardEvent<HTMLTextAreaElement>) => void;
+  onPrompt: (value: string) => void;
+}) {
+  const {draft} = control;
+  async function takeFile(file: File, fallbackName?: string) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const result = attachmentFromBytes(fallbackName || file.name, file.type, bytes);
+    if ('error' in result) control.rejectAttachment(result.error);
+    else control.setAttachment(result);
+  }
+  function onDragEnter(event: DragEvent) {
+    if (![...event.dataTransfer.types].includes('Files')) return;
+    event.preventDefault();
+    dragDepth.current += 1;
+    setDragOver(true);
+  }
+  function onDragOver(event: DragEvent) {
+    if (![...event.dataTransfer.types].includes('Files')) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+  }
+  function onDragLeave() {
+    dragDepth.current = Math.max(0, dragDepth.current - 1);
+    if (dragDepth.current === 0) setDragOver(false);
+  }
+  function onDrop(event: DragEvent) {
+    event.preventDefault();
+    dragDepth.current = 0;
+    setDragOver(false);
+    const file = event.dataTransfer.files?.[0];
+    if (file) void takeFile(file);
+  }
+  function onPaste(event: ClipboardEvent<HTMLTextAreaElement>) {
+    const items = [...(event.clipboardData?.items ?? [])];
+    const image = items.find(item => item.type === 'image/png' || item.type === 'image/jpeg');
+    const file = image?.getAsFile() ?? [...(event.clipboardData?.files ?? [])].find(item => item.type === 'image/png' || item.type === 'image/jpeg');
+    if (!file) return;
+    event.preventDefault();
+    const name = file.name && file.name !== 'image.png' ? file.name : (file.type === 'image/jpeg' ? 'Pasted image.jpg' : 'Pasted image.png');
+    void takeFile(file, name);
+  }
+  const canSend = !!draft.prompt.trim() || !!draft.attachment;
+  return <div className={'ai-composer' + (draft.attachment ? ' has-file' : '')} onDragEnter={onDragEnter} onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop}>
+    {draft.attachment && <div className="ai-file-chip" data-testid="ai-diagram-chip">
+      <FileIcon />
+      <span className="ai-file-name">{draft.attachment.name}</span>
+      <button type="button" className="ai-file-remove" data-testid="ai-diagram-remove" aria-label="Remove file" onClick={() => control.clearAttachment()}>✕</button>
+    </div>}
+    <div className={'ai-flow-field' + (generating ? ' is-generating' : '') + (dragOver ? ' is-drop' : '')}>
+      <Sparkles size={20} />
+      <textarea ref={fieldRef} className="ai-flow-input" data-testid="ai-flow-field" rows={1} aria-label="Ask AI" placeholder={dragOver ? 'Drop a PNG or JPEG' : 'Ask AI'} value={draft.prompt} readOnly={generating} aria-invalid={over || (failed && !neutral) || undefined} aria-describedby={showDescribed ? errorId : undefined} onChange={event => onPrompt(event.target.value)} onKeyDown={onKeyDown} onPaste={onPaste} />
+      {!generating && <button type="button" className="ai-clip" data-testid="ai-clip" aria-label="Attach a PNG or JPEG" title="Attach a PNG or JPEG" onClick={() => fileRef.current?.click()}><PaperclipIcon /></button>}
+      {generating ? <button type="button" className="ai-send is-stop" data-testid="ai-cancel" aria-label="Stop" title="Stop" onClick={() => void control.cancel()}><StopIcon /></button> : canSend ? <button type="button" className="ai-send" aria-label="Send" title="Send (Enter) · Shift+Enter for a new line" disabled={busy || over || !configured || !!control.disclosure} onClick={() => void control.generate()}><SendIcon /></button> : null}
+      <input ref={fileRef} className="ai-file-input" data-testid="ai-diagram-file" type="file" accept="image/png,image/jpeg,.png,.jpg,.jpeg" tabIndex={-1} onChange={event => { const file = event.target.files?.[0]; event.target.value = ''; if (file) void takeFile(file); }} />
+    </div>
+  </div>;
 }
 
 function VersionsControl({control, buttonRef}: {control: AiDraftControl; buttonRef: {current: HTMLButtonElement | null}}) {
@@ -1527,7 +1632,7 @@ function HistoryCapsule({control, mode, versionsRef, undoRef, askRef}: {control:
     <form className="ai-capsule" data-testid="ai-capsule" onSubmit={event => { event.preventDefault(); submit(); }}>
       <div className="ai-capsule-row">
         <Sparkles />
-        <input ref={askRef} className="ai-capsule-input" aria-label="Ask for changes" placeholder="Ask for changes" value={text} onChange={event => setText(event.target.value)} onKeyDown={event => { if (event.key !== 'Enter') return; event.preventDefault(); submit(); }} />
+        <input ref={askRef} className="ai-capsule-input" aria-label="Ask AI" placeholder="Ask AI" value={text} onChange={event => setText(event.target.value)} onKeyDown={event => { if (event.key !== 'Enter') return; event.preventDefault(); submit(); }} />
         {mode === 'undo' && <button type="button" ref={undoRef} className="ai-capsule-undo" data-testid="ai-undo" onClick={() => void control.undoApply()}>↶ Undo</button>}
         {mode === 'versions' && <VersionsControl control={control} buttonRef={versionsRef} />}
       </div>
@@ -1542,11 +1647,14 @@ function AiCapsule({control, askRef}: {control: AiDraftControl; askRef: {current
   const reasonId = useId();
   const focused = useRef('');
   const questions = (draft.questions ?? []).slice(0, 5);
+  const showApply = !!draft.draft || !!draft.knowledgeDraft || !!draft.diagramDraft;
+  const focusKey = draft.previewId || ((draft.knowledgeDraft || draft.diagramDraft) ? draft.jobId : '');
+  const diagramAsk = !draft.draft && !draft.knowledgeDraft && !draft.diagramDraft && questions.length > 0 && (draft.intent === 'diagram' || draft.kind === 'diagram');
   useEffect(() => {
-    if (!draft.previewId || focused.current === draft.previewId) return;
-    focused.current = draft.previewId;
+    if (!focusKey || focused.current === focusKey) return;
+    focused.current = focusKey;
     applyRef.current?.focus();
-  }, [draft.previewId]);
+  }, [focusKey]);
   function submit() {
     const next = text.trim();
     if (!next) return;
@@ -1555,34 +1663,96 @@ function AiCapsule({control, askRef}: {control: AiDraftControl; askRef: {current
     if (question && next.length <= ANSWER_CHAR_LIMIT) control.answer(question.key, next);
     else control.ask(next);
   }
+  function choose(key: string, option: string) {
+    if (key === 'which-path' && option === 'The path I named') {
+      const named = text.trim();
+      if (named && named.length <= ANSWER_CHAR_LIMIT) {
+        setText('');
+        control.answer(key, named);
+        return;
+      }
+    }
+    control.answer(key, option);
+  }
+  if (diagramAsk) {
+    const dismiss = questions.some(question => question.key !== 'create-scenario' && question.key !== 'which-path');
+    return <div className="ai-diagram-ask" data-testid="ai-diagram-ask">
+      <div className="ai-questions" data-testid="ai-questions">
+        {questions.map(question => <div key={question.key} className="ai-question" data-testid="ai-question" data-question-key={question.key}>
+          <p className="ai-question-text">{question.text}</p>
+          <div className="ai-question-options">
+            {question.options.slice(0, 3).map((option, index) => <button type="button" key={question.key + ':' + index} className="ai-question-option" data-testid="ai-question-option" data-question-key={question.key} onClick={() => choose(question.key, option)}>{option}</button>)}
+          </div>
+        </div>)}
+      </div>
+      <div className="ai-flow-field">
+        <Sparkles size={20} />
+        <input ref={askRef} className="ai-flow-input" aria-label="Ask AI" placeholder="Ask AI" value={text} onChange={event => setText(event.target.value)} onKeyDown={event => { if (event.key !== 'Enter') return; event.preventDefault(); submit(); }} />
+        {control.undoVisible && <button type="button" className="ai-capsule-undo" data-testid="ai-undo" onClick={() => void control.undoApply()}>↶ Undo</button>}
+        {dismiss && <button type="button" className="ai-capsule-dismiss" data-testid="ai-discard" aria-label="Dismiss draft" onClick={() => void control.discard()}>✕</button>}
+      </div>
+    </div>;
+  }
   return <div className="ai-capsule-wrap ai-flow-field">
     <form className={'ai-capsule' + (questions.length ? ' has-questions' : '')} data-testid="ai-capsule" onSubmit={event => { event.preventDefault(); submit(); }}>
       {!!questions.length && <div className="ai-questions" data-testid="ai-questions">
         {questions.map(question => <div key={question.key} className="ai-question" data-testid="ai-question" data-question-key={question.key}>
           <p className="ai-question-text">{question.text}</p>
           <div className="ai-question-options">
-            {question.options.slice(0, 3).map((option, index) => <button type="button" key={question.key + ':' + index} className="ai-question-option" data-testid="ai-question-option" data-question-key={question.key} onClick={() => control.answer(question.key, option)}>{option}</button>)}
+            {question.options.slice(0, 3).map((option, index) => <button type="button" key={question.key + ':' + index} className="ai-question-option" data-testid="ai-question-option" data-question-key={question.key} onClick={() => choose(question.key, option)}>{option}</button>)}
           </div>
         </div>)}
       </div>}
       <div className="ai-capsule-row">
         <Sparkles />
-        <input ref={askRef} className="ai-capsule-input" aria-label="Ask for changes" placeholder="Ask for changes" value={text} onChange={event => setText(event.target.value)} onKeyDown={event => { if (event.key !== 'Enter') return; event.preventDefault(); submit(); }} />
-        <button type="button" ref={applyRef} className="ai-capsule-apply" data-testid="ai-confirm" aria-disabled={reason ? true : undefined} aria-describedby={reason ? reasonId : undefined} onClick={() => { if (!reason) void control.confirm(); }}>✓ Apply</button>
+        <input ref={askRef} className="ai-capsule-input" aria-label="Ask AI" placeholder="Ask AI" value={text} onChange={event => setText(event.target.value)} onKeyDown={event => { if (event.key !== 'Enter') return; event.preventDefault(); submit(); }} />
+        {showApply && <button type="button" ref={applyRef} className="ai-capsule-apply" data-testid="ai-confirm" aria-disabled={reason ? true : undefined} aria-describedby={reason ? reasonId : undefined} onClick={() => { if (!reason && !draft.knowledgeHeld) void control.confirm(); }}>✓ Apply</button>}
         <button type="button" className="ai-capsule-dismiss" data-testid="ai-discard" aria-label="Dismiss draft" onClick={() => void control.discard()}>✕</button>
       </div>
     </form>
     {reason && <p id={reasonId} className="ai-reason" data-testid="ai-confirm-reason">{reason}</p>}
-    {draft.error && <p className="ai-error" role="alert" data-testid="ai-capsule-error">{errorCopy(draft.error.code, draft.error.message, draft.model)}</p>}
+    {draft.error && <p className="ai-error" role="alert" data-testid="ai-capsule-error">{aiErrorText(aiErrorView(draft.error.code, draft.error.message, draft.model, control.provider))}</p>}
   </div>;
 }
 
-function Disclosure({control}: {control: AiDraftControl}) {
-  const name = control.provider === 'openrouter' ? 'OpenRouter' : 'the model provider';
+function FollowUpCapsule({control, versionsRef, undoRef, askRef}: {control: AiDraftControl; versionsRef: {current: HTMLButtonElement | null}; undoRef: {current: HTMLButtonElement | null}; askRef: {current: HTMLInputElement | null}}) {
+  const [text, setText] = useState('');
+  function submit() {
+    const next = text.trim();
+    if (!next || next.length > PROMPT_CHAR_LIMIT) return;
+    setText('');
+    void control.generate(next);
+  }
+  return <div className="ai-capsule-wrap ai-flow-field">
+    <form className="ai-capsule has-questions" data-testid="ai-capsule" onSubmit={event => { event.preventDefault(); submit(); }}>
+      <div className="ai-questions" data-testid="ai-questions">
+        <div className="ai-question" data-testid="ai-question" data-question-key="mixed-details">
+          <p className="ai-question-text">Update the purpose too?</p>
+          <div className="ai-question-options">
+            <button type="button" className="ai-question-option" data-testid="ai-question-option" onClick={() => control.updateDetails()}>Update details</button>
+            <button type="button" className="ai-question-option" data-testid="ai-question-option" onClick={() => control.skipDetails()}>Skip</button>
+          </div>
+        </div>
+      </div>
+      <div className="ai-capsule-row">
+        <Sparkles />
+        <input ref={askRef} className="ai-capsule-input" aria-label="Ask AI" placeholder="Ask AI" value={text} onChange={event => setText(event.target.value)} onKeyDown={event => { if (event.key !== 'Enter') return; event.preventDefault(); submit(); }} />
+        {control.undoVisible && <button type="button" ref={undoRef} className="ai-capsule-undo" data-testid="ai-undo" onClick={() => void control.undoApply()}>↶ Undo</button>}
+        {!control.undoVisible && <VersionsControl control={control} buttonRef={versionsRef} />}
+      </div>
+    </form>
+  </div>;
+}
+
+function Disclosure({control, diagram}: {control: AiDraftControl; diagram: boolean}) {
+  const sent = control.provider === 'copilot'
+    ? 'Sent to GitHub Copilot'
+    : 'Sent to ' + (control.provider === 'openrouter' ? 'OpenRouter' : 'the model provider') + ' and the model’s provider';
   return <div className="ai-disclosure" data-testid="ai-disclosure">
-    <p>Before your first generation</p>
+    <p className="ai-disclosure-heading">Before your first generation</p>
+    {diagram && <p className="ai-disclosure-diagram" data-testid="ai-disclosure-diagram">This diagram image is sent to the selected AI provider. Screenshots and recordings are not.</p>}
     <div className="ai-disclosure-cols">
-      <div><p>Sent to {name} and the model’s provider</p><ul><li>Your scenario text</li><li>Screen names, selectors and their metadata</li><li>TnT’s authoring schema</li><li>Script source you include</li></ul></div>
+      <div><p>{sent}</p><ul><li>Your scenario text</li><li>Screen names, selectors and their metadata</li><li>TnT’s authoring schema</li><li>Script source you include</li></ul></div>
       <div><p>Not sent</p><ul><li>Screenshots or recordings</li><li>Runtime input values (names only)</li><li>Saved keys or other credentials</li><li>Other workspace files</li></ul></div>
     </div>
     <div className="ai-actions">
@@ -1592,51 +1762,120 @@ function Disclosure({control}: {control: AiDraftControl}) {
   </div>;
 }
 
-function SavedModelLine({control}: {control: AiDraftControl}) {
-  const model = control.config?.providers?.[control.provider]?.model;
-  return <div className="ai-chip-wrap">
-    <button type="button" className="ai-text" data-testid="ai-provider-chip" onClick={event => { control.openPanel(); control.openSettings(event.currentTarget); }}>{providerLabel(control.provider, model)}</button>
-  </div>;
+type AiAction = 'retry' | 'network' | 'try' | 'settings' | 'refine' | 'refresh';
+type AiErrorView = {title: string; body: string; actions: AiAction[]; openRouterKeys?: boolean; openRouterAccount?: boolean};
+
+function modelOf(config: AiDraftControl['config'], provider: AiDraftControl['provider']) {
+  return config?.providers?.[provider]?.model;
 }
 
-function providerLabel(id: ProviderId, model?: string) {
-  const name = id === 'openrouter' ? 'OpenRouter' : 'OpenAI-compatible';
-  return model ? name + ' · ' + model : name;
+function noticeCopy(code: string | undefined, message: string) {
+  if (code === 'CANCELLED') return 'Cancelled. Nothing was changed. Your previous draft is still on the canvas.';
+  if (code === 'INTERRUPTED') return 'Generation stopped because the workbench restarted. Your text is kept.';
+  return message;
 }
 
-function retryKind(code: string | undefined) {
-  if (code === 'SAVE_FAILED' || code === 'RATE_LIMITED' || code === 'PROVIDER_UNAVAILABLE') return 'retry' as const;
-  if (code === 'NETWORK_ERROR' || code === 'TIMEOUT') return 'network' as const;
-  if (code === 'AI_NOT_CONFIGURED' || code === 'AUTH_FAILED' || code === 'MODEL_UNAVAILABLE') return 'settings' as const;
-  if (code === 'CREDITS_REQUIRED') return 'account' as const;
-  if (code === 'INVALID_AI_OUTPUT' || code === 'AUTHORING_INVALID') return 'refine' as const;
-  if (code === 'SETTINGS_CHANGED' || code === 'WORKSPACE_STALE') return 'refresh' as const;
-  return 'none' as const;
-}
-
-function errorCopy(code: string | undefined, message: string, model?: string) {
+function aiErrorView(code: string | undefined, message: string, model: string | undefined, provider: AiDraftControl['provider']): AiErrorView {
+  const shown = model?.trim() || 'This model';
   switch (code) {
-    case 'AI_NOT_CONFIGURED': return 'Not set up. Add an API key in AI settings to generate. Your text is kept here.';
-    case 'AUTH_FAILED': return /expired|revoked/i.test(message) ? 'Key rejected — it may be expired or revoked. Create a new key in your OpenRouter account, then replace it in AI settings.' : 'Key rejected. The provider didn’t accept the saved key. Check or replace it in AI settings; nothing was removed.';
-    case 'CREDITS_REQUIRED': return 'Out of credits. The provider account needs credits for this model. Your text and draft are kept.';
-    case 'MODEL_UNAVAILABLE': return 'Model unavailable. “' + (model || 'This model') + '” isn’t available. TnT won’t switch models for you.';
-    case 'UNSUPPORTED_REQUEST': return 'The provider rejected the request. Shorten the input or pick a model.';
-    case 'RATE_LIMITED': return 'Provider busy. Still unavailable after the automatic retry. Try again in a minute.';
-    case 'PROVIDER_UNAVAILABLE': return 'Provider busy. Still unavailable after the automatic retry. Trying again may send another request.';
+    case 'AI_NOT_CONFIGURED':
+      return {title: 'AI isn’t set up', body: 'Choose a provider and model in AI settings. Your text is kept here.', actions: ['settings']};
+    case 'NOT_SIGNED_IN':
+      if (/isn.?t installed/i.test(message)) return {title: 'Copilot isn’t installed.', body: 'Run bash scripts/setup.sh, then send again.', actions: ['settings']};
+      return {title: 'Copilot isn’t signed in', body: 'Run copilot login in Terminal, then send again. Your text is kept here.', actions: ['try', 'settings']};
+    case 'POLICY_OFF':
+      return {title: 'Copilot is off for this account', body: 'Ask your GitHub admin to allow Copilot CLI. Your text is kept here.', actions: ['settings']};
+    case 'NO_SEAT': {
+      const login = /^(.+?) has no Copilot license/.exec(message)?.[1] || 'This account';
+      return {title: 'No Copilot seat', body: login + ' has no Copilot license. Run copilot login with your company account.', actions: ['try', 'settings']};
+    }
+    case 'MODEL_UNAVAILABLE':
+      return {
+        title: 'Model unavailable',
+        body: provider === 'copilot'
+          ? '“' + shown + '” isn’t on your Copilot plan. TnT won’t switch models for you.'
+          : '“' + shown + '” isn’t available. TnT won’t switch models for you.',
+        actions: ['settings'],
+      };
+    case 'AUTH_FAILED':
+      return {
+        title: 'Key rejected',
+        body: /expired|revoked/i.test(message)
+          ? (provider === 'openrouter'
+            ? 'It may be expired or revoked. Create a new key in your OpenRouter account, then replace it in AI settings.'
+            : 'It may be expired or revoked. Replace it in AI settings.')
+          : 'The provider didn’t accept the saved key. Check or replace it in AI settings; nothing was removed.',
+        actions: ['settings'],
+        openRouterKeys: provider === 'openrouter',
+      };
+    case 'CREDITS_REQUIRED':
+      return {title: 'Out of credits', body: 'The provider account needs credits for this model. Your text and draft are kept.', actions: [], openRouterAccount: provider === 'openrouter'};
+    case 'UNSUPPORTED_REQUEST':
+      return {title: 'The provider rejected the request', body: 'Shorten the input or pick a model.', actions: []};
+    case 'RATE_LIMITED':
+      return {title: 'Provider busy', body: 'Still unavailable after the automatic retry. Try again in a minute.', actions: ['retry']};
+    case 'PROVIDER_UNAVAILABLE':
+      return {title: 'Provider busy', body: 'Still unavailable after the automatic retry. Trying again may send another request.', actions: ['retry']};
     case 'NETWORK_ERROR':
-    case 'TIMEOUT': return 'No response. The connection dropped or 120 s passed. The request may still have been processed.';
+    case 'TIMEOUT':
+      return {title: 'No response', body: 'The connection dropped or 120 s passed. The request may still have been processed.', actions: ['network']};
     case 'INVALID_AI_OUTPUT':
-    case 'AUTHORING_INVALID': return 'Couldn’t build a flow. The reply didn’t fit TnT’s format, even after one repair.';
-    case 'SETTINGS_CHANGED': return 'AI settings changed. Settings changed after you started. Nothing was sent with the old settings.';
-    case 'WORKSPACE_STALE': return 'Workspace changed. Screens changed since this request started, so the preview is out of date.';
-    case 'CANCELLED': return 'Cancelled. Nothing was changed. Your previous draft is still on the canvas.';
-    case 'INTERRUPTED': return 'Generation stopped because the workbench restarted. Your text is kept.';
-    case 'CREDENTIAL_STORAGE_FAILED': return 'Secure storage isn’t available. Your typed key is kept.';
-    case 'SAVE_FAILED': return message;
-    default: return message;
+    case 'AUTHORING_INVALID':
+      return {title: 'Couldn’t build a flow', body: 'The reply didn’t fit TnT’s format, even after one repair.', actions: ['refine']};
+    case 'SETTINGS_CHANGED':
+      return {title: 'AI settings changed', body: 'Settings changed after you started. Nothing was sent with the old settings.', actions: ['refresh']};
+    case 'WORKSPACE_STALE':
+      return {title: 'Workspace changed', body: 'Screens changed since this request started, so the preview is out of date.', actions: ['refresh']};
+    case 'CREDENTIAL_STORAGE_FAILED':
+      return {title: 'Secure storage isn’t available', body: 'Your typed key is kept.', actions: []};
+    case 'SAVE_FAILED':
+      return {title: message, body: '', actions: ['retry']};
+    default:
+      return {title: message || 'Couldn’t generate.', body: '', actions: []};
   }
 }
 
-function Sparkles() {
-  return <svg className="ai-spark" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3.2l1.15 4.05L17.2 8.4l-4.05 1.15L12 13.6l-1.15-4.05L6.8 8.4l4.05-1.15L12 3.2z"/><path d="M18 14.2l.55 1.85L20.4 16.6l-1.85.55L18 19l-.55-1.85L15.6 16.6l1.85-.55L18 14.2z"/></svg>;
+function aiErrorText(view: AiErrorView) {
+  return view.body ? view.title + '. ' + view.body : view.title;
+}
+
+function ChipText({text}: {text: string}) {
+  const parts = text.split(/(copilot login|bash scripts\/setup\.sh)/g);
+  return <>{parts.map((part, index) => part === 'copilot login' || part === 'bash scripts/setup.sh' ? <code key={index} className="ai-code">{part}</code> : <span key={index}>{part}</span>)}</>;
+}
+
+function AiErrorState({id, view, onGenerate, onRefine, onSettings}: {id: string; view: AiErrorView; onGenerate: () => void; onRefine: () => void; onSettings: (target: HTMLElement) => void}) {
+  return <div className="ai-state" role="alert" data-testid="ai-error" id={id}>
+    <p className="ai-state-title">{view.title}</p>
+    {view.body && <p className="ai-state-body"><ChipText text={view.body} /></p>}
+    {view.openRouterAccount && <p><a href="https://openrouter.ai/settings/credits" target="_blank" rel="noreferrer">Open OpenRouter account</a></p>}
+    {view.openRouterKeys && <p><a href="https://openrouter.ai/keys" target="_blank" rel="noreferrer">Open OpenRouter keys</a></p>}
+    {!!view.actions.length && <div className="ai-state-actions">
+      {view.actions.map(action => action === 'settings'
+        ? <button type="button" className="ai-text" key={action} data-testid="ai-open-settings" onClick={event => onSettings(event.currentTarget)}>Open AI settings</button>
+        : action === 'refine'
+          ? <button type="button" className="ai-text" key={action} data-testid="ai-refine" onClick={onRefine}>Refine</button>
+          : <button type="button" className="ai-text" key={action} data-testid="ai-retry" onClick={onGenerate}>{action === 'network' ? 'Retry · may send another request' : action === 'refresh' ? 'Refresh and generate again' : action === 'try' ? 'Try again' : 'Retry'}</button>)}
+    </div>}
+  </div>;
+}
+
+function PaperclipIcon() {
+  return <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M8 12.5l6.2-6.2a3 3 0 0 1 4.2 4.2l-7.4 7.5a4.2 4.2 0 0 1-6-6l6.6-6.6"/></svg>;
+}
+
+function FileIcon() {
+  return <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="#0a63d1" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="9" cy="10" r="1.3"/><path d="M4 15l4.2-3.2a1 1 0 0 1 1.2 0L14 15l2-1.6a1 1 0 0 1 1.3 0L20 15"/></svg>;
+}
+
+function Sparkles({size = 22}: {size?: number}) {
+  return <svg className="ai-spark" viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3.2l1.15 4.05L17.2 8.4l-4.05 1.15L12 13.6l-1.15-4.05L6.8 8.4l4.05-1.15L12 3.2z"/><path d="M18 14.2l.55 1.85L20.4 16.6l-1.85.55L18 19l-.55-1.85L15.6 16.6l1.85-.55L18 14.2z"/></svg>;
+}
+
+function SendIcon() {
+  return <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 19V5"/><path d="M6 11l6-6 6 6"/></svg>;
+}
+
+function StopIcon() {
+  return <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.8"><circle cx="12" cy="12" r="9"/><rect x="9" y="9" width="6" height="6" rx="1" fill="currentColor" stroke="none"/></svg>;
 }
