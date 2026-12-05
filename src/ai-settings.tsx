@@ -2,6 +2,7 @@ import {forwardRef, useEffect, useId, useImperativeHandle, useMemo, useRef, useS
 import {createPortal} from 'react-dom';
 import {AiFlowRequestError, createAiFlowClient, type AiPublicConfig, type CatalogModel, type CopilotStatus, type ProviderId} from './ai-flow-client.js';
 import {Sheet} from './sheet.js';
+import {isPrivateHost} from '../server/ai/private-host.js';
 
 type KeyedProviderId = Exclude<ProviderId, 'copilot'>;
 const KEYED: KeyedProviderId[] = ['openrouter', 'openai-compatible'];
@@ -65,26 +66,7 @@ function emptySlice(baseUrl = ''): Slice {
   return {model: '', baseUrl, apiKey: '', editVersion: 0, modelDirty: false, baseDirty: false, revealed: false, useSession: false};
 }
 
-function isPrivateHost(hostname: string) {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal') || host === '0.0.0.0' || host === '::1') return true;
-  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (ipv4) {
-    const parts = ipv4.slice(1).map(Number);
-    if (parts.some(part => part > 255)) return true;
-    const [a, b] = parts;
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    return false;
-  }
-  if (host.includes(':')) return host === '::1' || host.startsWith('fe80:') || host.startsWith('fc') || host.startsWith('fd');
-  return false;
-}
-
-/** Inline twin of the server cloud-URL check. http and local hosts are rejected. */
+/** Same host check the server uses before it stores or calls a cloud base URL. */
 export function cloudBaseUrlProblem(value: string) {
   let url: URL;
   try { url = new URL(value); }

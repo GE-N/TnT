@@ -173,6 +173,9 @@ test('local providers, Anthropic, and non-cloud base URLs are rejected', async (
       saveBody({baseUrl: 'http://127.0.0.1:11434'}),
       saveBody({baseUrl: 'https://127.0.0.1/v1'}),
       saveBody({baseUrl: 'https://10.1.2.3/v1'}),
+      saveBody({baseUrl: 'https://localhost./v1'}),
+      saveBody({baseUrl: 'https://[::ffff:127.0.0.1]/v1'}),
+      saveBody({baseUrl: 'https://[::ffff:169.254.169.254]/v1'}),
       saveBody({baseUrl: 'http://api.openai.com/v1'}),
     ];
     for (const body of cases) {
