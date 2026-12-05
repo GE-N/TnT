@@ -47,7 +47,12 @@ export async function openApp(page: Page, url: string) {
   const status = page.waitForResponse(response => response.url().includes('/api/status') && response.ok());
   await page.goto(url);
   await status;
-  await expect(page.locator('.canvas-viewport')).toBeVisible();
+  const canvas = page.locator('.canvas-viewport');
+  const skip = page.getByTestId('health-skip');
+  // A fresh server shows the Mac health card instead of the canvas until the author skips it.
+  await expect(canvas.or(skip)).toBeVisible();
+  if (await skip.isVisible()) await skip.click();
+  await expect(canvas).toBeVisible();
 }
 
 export async function askGuestCheckout(page: Page) {
