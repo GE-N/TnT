@@ -93,7 +93,15 @@ test('first-run health card, dismissal, sample project, and unchanged Ask AI set
     assert.match(document.querySelector('[data-testid="health-card"]')?.textContent ?? '', /This Mac is ready/);
     assert.match(document.body.textContent ?? '', /Try the sample project/);
     await click('Try the sample project');
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const opened = /Sample/.test(document.querySelector('[aria-label="Manage workspace"]')?.textContent ?? '')
+        && document.querySelector('[data-testid="health-card"]') === null
+        && document.querySelector('[data-testid="ai-flow-field"]') !== null
+        && (document.body.textContent ?? '').includes('Home')
+        && (document.body.textContent ?? '').includes('Detail');
+      if (opened) break;
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    }
     assert.match(document.querySelector('[aria-label="Manage workspace"]')?.textContent ?? '', /Sample/);
     assert.equal(document.querySelector('[data-testid="health-card"]'), null);
     assert.ok(document.querySelector('[data-testid="ai-flow-field"]'), 'Ask AI stays available once a workspace is open');

@@ -45,8 +45,15 @@ export {expect};
 
 export async function openApp(page: Page, url: string) {
   const status = page.waitForResponse(response => response.url().includes('/api/status') && response.ok());
+  const health = page.waitForResponse(response => response.url().includes('/api/health') && response.request().method() === 'GET', {timeout: 15_000}).catch(() => null);
   await page.goto(url);
   await status;
+  const healthResponse = await health;
+  // The canvas paints before the health check returns. A fresh server then replaces it with the Mac card.
+  if (healthResponse?.ok()) {
+    const report = await healthResponse.json() as {dismissed?: boolean; workspaceCount?: number};
+    if (!report.dismissed && report.workspaceCount === 0) await page.getByTestId('health-skip').click();
+  }
   await expect(page.locator('.canvas-viewport')).toBeVisible();
 }
 
