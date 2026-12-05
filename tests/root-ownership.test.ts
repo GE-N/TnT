@@ -378,9 +378,10 @@ test('production knowledge uses the held root guard and the standalone renderer'
     assert.equal((await save(0)).status, 200);
     const reader = base + `/knowledge/workspaces/${workspace.id}/`;
     let html = '';
+    const published = [/Up to date/, /Why this flow exists/, /Open the directory/];
     for (let attempt = 0; attempt < 100; attempt++) {
       html = await (await fetch(reader)).text();
-      if (html.includes('Up to date')) break;
+      if (published.every(pattern => pattern.test(html))) break;
       await new Promise(resolve => setTimeout(resolve, 100));
     }
     assert.match(html, /Up to date/);
