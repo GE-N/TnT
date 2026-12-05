@@ -109,6 +109,7 @@ export function createApiHandler(runner: ReturnType<typeof createRunner>, artifa
       if (request.method === 'POST' && url.pathname === '/api/picker/captures') return json(200, await runner.picker.capture(await readJson(request)));
       if (request.method === 'POST' && url.pathname === '/api/picker/candidates') return json(200, runner.picker.candidates(await readJson(request)));
       if (request.method === 'POST' && url.pathname === '/api/picker/preview') return json(200, runner.picker.preview(await readJson(request)));
+      if (request.method === 'POST' && url.pathname === '/api/picker/resolve') return json(200, runner.picker.resolve(await readJson(request)));
       if (request.method === 'POST' && url.pathname === '/api/picker/step') {
         const input = await readJson(request);
         const step = runner.picker.buildStep(input);

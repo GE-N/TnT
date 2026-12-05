@@ -20,6 +20,8 @@ import {edgeLabelBox,screenNodeSteps} from './canvas-node-steps.js';
 import {KnowledgeScenarioControl,type KnowledgeMount} from './knowledge-sheet.js';
 import {closePanel,openPanel,useSidePanels} from './side-panels.js';
 import {UnusedConnectionsSheet} from './unused-connections-sheet.js';
+import {BindPanel, type BindUpdate} from './bind-panel.js';
+import {flowElementSteps, type ElementSelector} from './bind-targets.js';
 const runLockReason='Unavailable while the scenario is running.';
 
 export const emptyCanvas=():CanvasGraph=>({screens:[],edges:[],paths:[]});
@@ -453,7 +455,7 @@ export function CanvasEditor({graph,onChange,catalog,diagnostics,pathId,onPathCh
  const discardedVisit=useRef('');
  useEffect(()=>{if(newStep||!discardedVisit.current)return;const visitId=discardedVisit.current;discardedVisit.current='';Array.from(document.querySelectorAll<HTMLElement>('[data-visit-id]')).find(element=>element.dataset.visitId===visitId)?.querySelector<HTMLButtonElement>('.add-visit-step')?.focus();},[newStep]);
  const [expandedRow,setExpandedRow]=useState('');const [openScriptId,setOpenScriptId]=useState('');const [inspectorYielded,setInspectorYielded]=useState(false);const [panelOpen,setPanelOpen]=useState(false);const scriptOpener=useRef<HTMLElement|null>(null);const restoreScriptFocus=useRef(false);const scenarioTrigger=useRef<HTMLButtonElement>(null);const scenarioPanelId=useId();const panelOpenRef=useRef(false);const notifyScenarioPanel=useRef(onScenarioPanelChange);panelOpenRef.current=panelOpen;notifyScenarioPanel.current=onScenarioPanelChange; const [scriptUndo,setScriptUndo]=useState<{text:string;rows:ScriptRow[];kind:'deleted'|'moved';rowId:string;index:number;at:number}|undefined>();const [announcement,setAnnouncement]=useState('');
- const [stepListFocus,setStepListFocus]=useState<{visitId:string;id:string}>();
+ const [stepListFocus,setStepListFocus]=useState<{visitId:string;id:string}>();const [bindOpen,setBindOpen]=useState(false);
  useEffect(()=>{setScriptUndo(undefined);},[scenarioId]);
  const [nodeInfoId,setNodeInfoId]=useState('');const [yamlHost,setYamlHost]=useState(false);const [yamlOpen,setYamlOpen]=useState(false);const yamlOpener=useRef<HTMLElement|null>(null);
  const incomingGraph=graph;
@@ -564,6 +566,23 @@ export function CanvasEditor({graph,onChange,catalog,diagnostics,pathId,onPathCh
   perform(()=>{const privateOperation=visitId?privateVisitOperation(graph!,pathId,visitId,testId):{graph:graph!,testId};if(privateOperation.graph.screens.some(screen=>screen.tests.length>600))throw new Error('This node has reached its stored step limit. Remove unused steps before copying more.');changeChecks(edit(privateOperation.graph,privateOperation.testId),undoChange);});
  }
  function updateOperation(testId:string,visitId:string|undefined,edit:(test:CanvasTest)=>CanvasTest){editOperation(testId,visitId,(canvas,id)=>({...canvas,screens:canvas.screens.map(screen=>({...screen,tests:screen.tests.map(test=>test.id===id?edit(test):test)}))}));}
+ function withElementSelector(test:CanvasTest,selector:ElementSelector):CanvasTest{
+  if(test.check)return {...test,check:{...test.check,target:selector.target,match:selector.match,value:selector.value}};
+  if(test.tap)return {...test,tap:{...test.tap,target:selector.target,match:selector.match,value:selector.value}};
+  if(test.back)return {...test,back:true,backSelector:{...(backControl(test)??{target:'text',match:'exact',value:''}),target:selector.target,match:selector.match,value:selector.value}};
+  return test;
+ }
+ function bindSelectors(updates:BindUpdate[]){
+  if(runLocked||!updates.length||!graph||!path)return;
+  perform(()=>{
+   let next=graph;
+   for(const update of updates){
+    const owned=privateVisitOperation(next,pathId,update.visitId,update.testId);
+    next={...owned.graph,screens:owned.graph.screens.map(screen=>({...screen,tests:screen.tests.map(test=>test.id===owned.testId?withElementSelector(test,update.selector):test)}))};
+   }
+   changeChecks(next,true);
+  });
+ }
  // This legacy path edits screen/connection operations only; visits commit their local drafts through saveVisitStep.
  function updateCheck(screenId:string,id:string,patch:Partial<ScreenCheck>,visitId?:string){updateOperation(id,visitId,test=>test.back?{...test,backSelector:{...backControl(test)!,...patch}}:test.tap?{...test,tap:{...test.tap,...patch}}:{...test,check:{...test.check!,...patch}});}
  function moveOperation(screenId:string,id:string,neighbor:string,visitId?:string){
@@ -915,7 +934,8 @@ export function CanvasEditor({graph,onChange,catalog,diagnostics,pathId,onPathCh
   const visits=routeVisits(graph!,path).map((visit,index)=>({visit,index})).filter(({index})=>visitScreenId(graph!,path,index)===screenId);
   if(!visits.length)return <button className="visit-start-button" disabled={disabled} aria-label={'Use '+node.title+' as scenario start'} onClick={()=>perform(()=>setScenarioStart(screenId))}>Use as scenario start</button>;
   const expanded=expandedVisitId(screenId);
-  return <>{draftInvalid&&<p className="inspector-draft-notice" role="status">⚠ Draft kept, not valid yet</p>}{visits.map(({visit,index})=>{const visitRun=runView?.visitStatus(visit.id);return <section key={visit.id} className={'canvas-visit-section '+(expanded===visit.id?'selected-visit':'')} aria-label={'Visit '+(index+1)+' · '+node.title+' operations'} data-visit-id={visit.id}><button className="visit-section-heading" aria-expanded={expanded===visit.id} aria-controls={expanded===visit.id?apiId+'-visit-'+visit.id:undefined} onClick={()=>{setSelected(screenId);setSelectedVisit(visit.id);}}><span className="visit-disclosure" aria-hidden="true">{expanded===visit.id?'▾':'▸'}</span><span>Visit {index+1} · {node.title}<small>{scenarios.find(item=>item.id===scenarioId)?.name}</small></span>{visitRun&&<RunStatusBadge status={visitRun}/>}</button>{expanded===visit.id&&<div className="visit-section-body" id={apiId+'-visit-'+visit.id}>{visit.operationIds?.filter(id=>!node.tests.some(test=>test.id===id)).map(id=><div className="visit-step-repair" key={id}><p>This step belongs to the previous destination: {graph!.screens.flatMap(screen=>screen.tests).find(test=>test.id===id)?.label??'Missing step'}. Remove it or restore the destination.</p><button disabled={disabled||runLocked} onClick={()=>perform(()=>changeChecks(updateVisitOperations(freezeVisitOperations(graph!),pathId,visit.id,visit.operationIds!.filter(item=>item!==id))))}>Remove from this visit</button></div>)}{reviewNotice&&expanded===visit.id&&<p className="destination-review-notice" role="status">{reviewNotice}</p>}<p className="sr-only" role="status">{announcement}</p>{renderChecks(screenId,undefined,index)}</div>}</section>;})}</>;
+  const unresolvedTargets=flowElementSteps(graph!,path.id).filter(step=>step.unresolved).length;
+  return <>{unresolvedTargets>0&&<button type="button" className="resolve-from-simulator" data-testid="resolve-from-simulator" aria-disabled={runLocked||!picker?.deviceId||undefined} title={runLocked?runLockReason:!picker?.deviceId?'Connect a simulator before resolving targets.':undefined} onClick={()=>{if(runLocked||!picker?.deviceId)return;setBindOpen(true);}}>Resolve from simulator</button>}{draftInvalid&&<p className="inspector-draft-notice" role="status">⚠ Draft kept, not valid yet</p>}{visits.map(({visit,index})=>{const visitRun=runView?.visitStatus(visit.id);return <section key={visit.id} className={'canvas-visit-section '+(expanded===visit.id?'selected-visit':'')} aria-label={'Visit '+(index+1)+' · '+node.title+' operations'} data-visit-id={visit.id}><button className="visit-section-heading" aria-expanded={expanded===visit.id} aria-controls={expanded===visit.id?apiId+'-visit-'+visit.id:undefined} onClick={()=>{setSelected(screenId);setSelectedVisit(visit.id);}}><span className="visit-disclosure" aria-hidden="true">{expanded===visit.id?'▾':'▸'}</span><span>Visit {index+1} · {node.title}<small>{scenarios.find(item=>item.id===scenarioId)?.name}</small></span>{visitRun&&<RunStatusBadge status={visitRun}/>}</button>{expanded===visit.id&&<div className="visit-section-body" id={apiId+'-visit-'+visit.id}>{visit.operationIds?.filter(id=>!node.tests.some(test=>test.id===id)).map(id=><div className="visit-step-repair" key={id}><p>This step belongs to the previous destination: {graph!.screens.flatMap(screen=>screen.tests).find(test=>test.id===id)?.label??'Missing step'}. Remove it or restore the destination.</p><button disabled={disabled||runLocked} onClick={()=>perform(()=>changeChecks(updateVisitOperations(freezeVisitOperations(graph!),pathId,visit.id,visit.operationIds!.filter(item=>item!==id))))}>Remove from this visit</button></div>)}{reviewNotice&&expanded===visit.id&&<p className="destination-review-notice" role="status">{reviewNotice}</p>}<p className="sr-only" role="status">{announcement}</p>{renderChecks(screenId,undefined,index)}</div>}</section>;})}</>;
  }
  function screenVisits(screenId:string){return graph&&scenarioMode&&path?.screenId?routeVisits(graph,path).map((visit,index)=>({visit,index})).filter(({index})=>visitScreenId(graph!,path,index)===screenId):[];}
  function expandedVisitId(screenId:string){const visits=screenVisits(screenId);const active=runView?.activeVisitId?visits.find(({visit})=>visit.id===runView.activeVisitId):undefined;return (active??visits.find(({visit})=>visit.id===selectedVisit)??visits[0])?.visit.id;}
@@ -1014,6 +1034,7 @@ export function CanvasEditor({graph,onChange,catalog,diagnostics,pathId,onPathCh
  {infoScreen&&<NodeInfo screen={infoScreen} disabled={disabled} error={error} onImage={file=>void image(infoScreen.id,file)} onRemove={()=>onChange({...graph,screens:graph.screens.map(screen=>screen.id===infoScreen.id?{...screen,referenceScreenshot:undefined}:screen)})} onClose={()=>{setNodeInfoId('');setError('');}}/>}
  {error&&!infoScreen&&<div className="notice error" role="alert">{error}</div>}
  {yamlHost&&yaml!==undefined&&onYamlChange&&createPortal(<FloatingCard open={yamlOpen} label="YAML" position={cards?.yaml} onPosition={position=>onCardPosition?.('yaml',position)} opener={yamlOpener.current} onClose={()=>setYamlOpen(false)}><YamlEditor yaml={yaml} onChange={onYamlChange} disabled={disabled||runLocked} inputId="yaml-card" deletionWarnings={yamlDeletionWarnings} onDelete={onYamlDelete} reservedLines={reservedLines}/></FloatingCard>,document.body)}
+ {bindOpen&&picker&&path&&createPortal(<BindPanel flowName={scenarios.find(item=>item.id===scenarioId)?.name??path.name} steps={flowElementSteps(graph!,pathId)} token={picker.token} deviceId={picker.deviceId} yaml={yaml??''} runLocked={runLocked||picker.disabled} runTone={(visitId,testId)=>runView?.stepStatus(visitId,testId)?.tone} onBind={bindSelectors} onBusy={picker.onBusy} onClose={()=>setBindOpen(false)}/>,document.body)}
  {openScriptId&&runScripts&&(()=>{const row=runScripts.rows.find(item=>item.id===openScriptId);if(!row)return null;const ordered=orderedSteps();const view={...scriptRowView(row,runScripts.rows,ordered,runScripts.trust,runScripts.results,runScripts.running,runScripts.passedRun,runScripts.executionOrder),trustUnknown:!!runScripts.trustLoadFailed};const afterLast=row.beforeStep.index>=ordered.length;return createPortal(<ScriptEditor row={row} view={view} sourceWorkspace={runScripts.sourceWorkspace} stepNumber={afterLast?ordered.length:row.beforeStep.index+1} afterLast={afterLast} hasMock={runScripts.hasMock} untrustedLeft={runScripts.trustBlockCount} running={runScripts.running} timedOut={runScripts.timedOut} onChange={patch=>{setScriptUndo(undefined);runScripts.onUpdate(row.id,patch);}} onTrust={()=>runScripts.onTrust(row.id)} onStop={runScripts.onStop} onRunAgain={runScripts.onRunAgain} onOpenLog={runScripts.onOpenLog} onClose={closeScript} onYieldInspector={yielded=>setInspectorYielded(current=>current===yielded?current:yielded)}/>,document.body);})()}
  </>}
  </section>;

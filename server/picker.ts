@@ -3,6 +3,7 @@ import { mkdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Device, Execute } from './runner.js';
 import { parseDocument, parseAllDocuments, stringify, isSeq } from 'yaml';
+import { classifyTargets, readResolveTargets } from './authoring/resolve-targets.js';
 
 export class InspectionCleanupError extends Error {}
 export type Inspector = { version(): Promise<string>; hierarchy(deviceId: string): Promise<string> };
@@ -141,6 +142,11 @@ export function createPicker(options: { artifactDirectory: string; execute: Exec
       const x = input.x * capture.width, y = input.y * capture.height;
       return structuredClone(capture.candidates.filter(({ bounds: b }) => x >= b.x && y >= b.y && x <= b.x + b.width && y <= b.y + b.height).sort((a, b) => a.bounds.width * a.bounds.height - b.bounds.width * b.bounds.height));
     },
+    resolve(input: { captureId?: unknown; targets?: unknown }) {
+      if (!input || typeof input.captureId !== 'string' || !input.captureId) throw new Error('Choose a capture from the current screen.');
+      const { capture } = stored(input.captureId);
+      return {captureId: capture.id, deviceName: capture.deviceName, capturedAt: capture.capturedAt, expiresAt: capture.expiresAt, width: capture.width, height: capture.height, results: classifyTargets(capture.candidates, readResolveTargets(input.targets), literalTextMatches)};
+    },
     async screen(id: string) { return stored(id).png; },
   };
 }
@@ -190,6 +196,11 @@ function selectMatches(nodes: Candidate[], selector: Selector, deepest = true, a
 function isDescendant(node: Candidate, ancestor: Candidate, nodes: Candidate[]): boolean {
   for (let parentId = node.parentId; parentId; parentId = nodes.find(parent => parent.id === parentId)?.parentId) if (parentId === ancestor.id) return true;
   return false;
+}
+
+/** Text-only matches using the same literal, case-folding, and deepest-element rules as selector preview. */
+export function literalTextMatches(candidates: Candidate[], text: string): Candidate[] {
+  return selectMatches(candidates, {text});
 }
 
 function targetIdentity(node: Candidate, nodes: Candidate[]) {

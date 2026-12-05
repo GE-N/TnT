@@ -291,11 +291,12 @@ function canvasTest(operation: DraftOperation, id: string, scenarioId: string, c
   }
   if (operation.target.kind === 'unresolved') {
     const empty = {target: 'text' as const, match: 'exact' as const, value: ''};
+    const description = operation.target.description;
     if (operation.kind === 'checkVisible' || operation.kind === 'checkAbsent') {
-      return {...base, role: 'assertion' as const, label: 'Check', check: {...empty, visibility: operation.kind === 'checkVisible' ? 'visible' as const : 'absent' as const}};
+      return rememberPending({...base, role: 'assertion' as const, label: 'Check', check: {...empty, visibility: operation.kind === 'checkVisible' ? 'visible' as const : 'absent' as const}}, description);
     }
-    if (operation.kind === 'back') return {...base, role: 'action' as const, label: 'Back', back: true, backSelector: {...empty}};
-    return {...base, role: 'action' as const, label: 'Tap', tap: {...empty}};
+    if (operation.kind === 'back') return rememberPending({...base, role: 'action' as const, label: 'Back', back: true, backSelector: {...empty}}, description);
+    return rememberPending({...base, role: 'action' as const, label: 'Tap', tap: {...empty}}, description);
   }
   const selector = operation.target.kind === 'selector' ? operation.target.selector : context.targets[operation.target.ref].selector;
   if (!selector) throw new Error(`Missing selector for ${operation.key}.`);
@@ -305,6 +306,12 @@ function canvasTest(operation: DraftOperation, id: string, scenarioId: string, c
   }
   if (operation.kind === 'back') return {...base, role: 'action', label: 'Back', back: true, backSelector: {...selector}};
   return {...base, role: 'action', label: tapLabel(selector), tap: {...selector}};
+}
+
+/** Keeps the AI description on the step without writing it into executable YAML. */
+function rememberPending(test: CanvasTest, description: string): CanvasTest {
+  const pendingTarget = description.trim().slice(0, 1000);
+  return pendingTarget ? Object.assign(test, {pendingTarget}) : test;
 }
 
 function unwrittenEmpty(test: CanvasTest) {
