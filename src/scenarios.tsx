@@ -20,6 +20,8 @@ import type {WorkspaceDraft} from '../server/workspace-store.js';
 import {CanvasEditor,emptyCanvas} from './canvas.js';
 import {AiFlow,useAiDraft} from './ai-flow.js';
 import {AiSettings,type AiSettingsHandle} from './ai-settings.js';
+import {FirstRunCard,HealthSheet,macStatusLabel} from './health-check.js';
+import type {WorkbenchHealth} from '../server/health.js';
 import {closePanel,openPanel,useSidePanels} from './side-panels.js';
 import {ResultsSheet} from './results-sheet.js';
 import {dotKind} from './results-view.js';
@@ -47,7 +49,7 @@ function mergeBlankScripts(saved:ScenarioDefinition[],local:ScenarioDefinition[]
   });
 }
 
-export function Scenarios({ token, deviceId, bundleId, launchBusy, onRunning, recoverSession=false, simulatorConnected=!!deviceId&&!!token }: { token: string; deviceId: string; bundleId: string; launchBusy: boolean; onRunning: (running: boolean) => void; recoverSession?: boolean; simulatorConnected?: boolean }) {
+export function Scenarios({ token, deviceId, bundleId, launchBusy, onRunning, recoverSession=false, simulatorConnected=!!deviceId&&!!token, health=null, onHealthRefresh, onDismissHealth }: { token: string; deviceId: string; bundleId: string; launchBusy: boolean; onRunning: (running: boolean) => void; recoverSession?: boolean; simulatorConnected?: boolean; health?: WorkbenchHealth | null; onHealthRefresh?: () => void; onDismissHealth?: () => void }) {
   simulatorConnected=simulatorConnected&&!!deviceId&&!!token;
   const [definitions,setDefinitions]=useState<ScenarioDefinition[]>([]);
   const [scenarioId,setScenarioId]=useState('');
@@ -488,6 +490,7 @@ export function Scenarios({ token, deviceId, bundleId, launchBusy, onRunning, re
       else if(action.kind==='open')receive(await api('/api/workspaces/'+action.id+'/open',{}));
       else if(action.kind==='import'){const imported=await api('/api/workspaces/import',{package:action.package,name:action.name,filename:importFilenameClaim(action.filename)});receive(imported);if(reservedPlacements({yaml:imported.yaml??'',flows:JSON.stringify(imported.flows??{}),scenarios:imported.scenarios??[],runtimeText:''}).length)setReservedVisible(true);}
       else if(action.kind==='new')loadWorkspace({id:'',name:action.name,yaml:'appId: com.example.HybridApp\n---\n- launchApp\n',flows:{},scenarios:[],canvas:emptyCanvas()});
+      else if(action.kind==='sample'){receive(await api('/api/workspaces/sample',{}));onHealthRefresh?.();}
       else if(action.kind==='rename')setName(action.name);
       else{
         const source=options?.discard?(lastValid.current??reviewedContent({name:action.name})):saved?{...saved,name:action.name}:reviewedContent({name:action.name});
@@ -768,17 +771,25 @@ export function Scenarios({ token, deviceId, bundleId, launchBusy, onRunning, re
   function closeAiSettings(){aiReturnPending.current=true;closePanel('settings');setAiSettingsOpen(false);}
   openAiSettingsRef.current=openAiSettings;
   const ai=useAiDraft({token,workspaceId,revision:savedRevision,running,canvas,scenarios:definitions,contentKey:currentKey,loadRevision,readView:()=>viewRef.current,save:()=>save(),loadWorkspace,selectScenario,rememberView,fetchWorkspace:id=>api('/api/workspaces/'+id),saveWorkspaceView:(id,view)=>api('/api/workspaces/'+id+'/view',view),onOpenSettings:openAiSettings});
+  const showFirstRun=!!health&&!health.dismissed&&health.workspaceCount===0&&!workspaceId;
+  async function openSample(){
+    const action:WorkspaceAction={kind:'sample'};
+    if(running||submitting||pickerBusy||launchBusy){setError('Wait for execution and cleanup before managing the workspace.');return;}
+    try{const saved=await prepareSwitch(action);await workspaceAction(action,saved);}
+    catch(error){setError(error instanceof Error?error.message:'The sample workspace could not be created.');}
+  }
+  function openHealth(){openPanel('health');onHealthRefresh?.();}
   const recoveryNote=showRecovery&&recoveryOpen&&<div ref={recoveryNoteRef} className="recovery-note" role="dialog" aria-label="Recovered draft" data-recovery-for="workspace" style={recoveryBox?{top:Math.max(8,Math.min(recoveryBox.bottom+6,window.innerHeight-8)),left:Math.max(8,Math.min(recoveryBox.left,window.innerWidth-288))}:undefined}><p>Unsaved changes from <time dateTime={draftSavedAt}>{draftSavedAt?new Date(draftSavedAt).toLocaleString():'earlier'}</time> were recovered.{staleDraft?' Based on an older version.':''}</p><div className="recovery-note-actions">{staleDraft?<button type="button" className="primary" onClick={()=>void copyWithDraft()}>Restore as a copy</button>:<button type="button" className="primary" onClick={()=>draftRecord.current&&restoreDraft(draftRecord.current)}>Restore draft</button>}<button type="button" onClick={()=>void keepSaved()}>Keep saved version</button></div></div>;
   return <WorkspaceDrafts.Provider value={reportDraft}><RecoveredFields.Provider value={recoveredFields}><YamlDraftProvider resetToken={loadRevision} yaml={yaml}><section className="panel scenario-panel" aria-labelledby="scenario-heading">
     <div className="panel-heading"><span className="section-number">03</span><div><h2 id="scenario-heading">Scenario workspace</h2><p>Design scenarios on the shared canvas. Connect a simulator when ready to run.</p></div></div>
     {!!lastValid.current?.omittedValues?.length&&missingValues({...lastValid.current,scenarios:definitions,automation}).length>0&&<aside className="draft-banner" role="status"><p>Imported values need repair before execution: {missingValues({...lastValid.current,scenarios:definitions,automation}).join(' ')}</p><button onClick={event=>revealAdvanced(focusOmitted,event.currentTarget)}>Review required values</button></aside>}
-    <div className="canvas-workspace"><div className="workspace-canvas"><WorkspaceManager onOpenSettings={()=>openAiSettings()} imported={scriptSource?.kind==='import'||scriptTrust.some(item=>item.origin==='imported')} empty={noWorkspace} token={token} id={workspaceId} name={name} status={persistenceStatus} statusNote={pauseNote} dirty={dirty} busy={submitting||pickerBusy} blocked={running||launchBusy||pickerBusy} onAction={workspaceAction} onSave={manualSave} onPrepare={prepareSwitch} onExport={async({includeValues,savedOnly})=>{
+    <div className="canvas-workspace"><div className="workspace-canvas"><WorkspaceManager onOpenSettings={()=>openAiSettings()} onCheckMac={openHealth} macStatus={health&&!showFirstRun?{label:macStatusLabel(health),tone:health.ready?'ok':'attention'}:undefined} imported={scriptSource?.kind==='import'||scriptTrust.some(item=>item.origin==='imported')} empty={noWorkspace} token={token} id={workspaceId} name={name} status={showFirstRun?'No workspace open':persistenceStatus} statusNote={pauseNote} dirty={dirty} busy={submitting||pickerBusy} blocked={running||launchBusy||pickerBusy} onAction={workspaceAction} onSave={manualSave} onPrepare={prepareSwitch} onExport={async({includeValues,savedOnly})=>{
       let source=lastValid.current;
       if(!savedOnly&&!running&&!launchBusy){source=await manualSave();}
       if(!source?.id)throw new Error('Save valid authored work before exporting. Repair incomplete drafts first.');
       return api('/api/workspaces/export',{id:source.id,expectedRevision:source.metadata?.revision??0,includeValues});
     }} recovery={conflict} notice={chooserNotice} openSignal={chooserSignal} onRecover={showRecovery?(button)=>{recoveryButtonRef.current=button;setRecoveryOpen(open=>!open);}:undefined} recoveryOpen={recoveryOpen}/>
-    {noWorkspace?<div className="empty-state"><h3>No workspace open</h3><p>Open a saved workspace, create new work, or restore from Trash.</p></div>:<>
+    {showFirstRun&&health?<FirstRunCard report={health} busy={submitting||pickerBusy} onSample={()=>void openSample()} onRefresh={()=>onHealthRefresh?.()} onSkip={()=>onDismissHealth?.()}/>:noWorkspace?<div className="empty-state"><h3>No workspace open</h3><p>Open a saved workspace, create new work, or restore from Trash.</p></div>:<>
     {pendingDraft&&<button type="button" className="confirm go-to-issue" onClick={goToFirstIssue}>Go to first issue</button>}{scenarioNotice&&<p className="scenario-notice" role="status"><span>{scenarioNotice}</span><button type="button" className="text-button" onClick={()=>setScenarioNotice('')}>Dismiss</button></p>}
     <p className="field-hint" hidden>Drafts are kept on this computer's runner store (.tnt), excluding confidential runtime inputs.</p>
     {draftError&&<div className="draft-banner danger" role="alert"><p>A recovered draft couldn't be read.</p>{confirmCorrupt?<><p>Discard the unreadable draft? This can't be undone.</p><button type="button" className="workspace-danger" onClick={()=>void discardCorrupt()}>Discard</button><button type="button" ref={corruptCancelButton} onClick={()=>setConfirmCorrupt(false)}>Cancel</button></>:<button type="button" ref={discardDraftButton} onClick={()=>setConfirmCorrupt(true)}>Discard draft</button>}</div>}
@@ -788,7 +799,8 @@ export function Scenarios({ token, deviceId, bundleId, launchBusy, onRunning, re
     </>}
     </div></div>
     {aiSettingsOpen&&<AiSettings ref={aiSettings} token={token} focusNonce={aiFocus} onCloseCard={closeAiSettings}/>}
-    {!noWorkspace&&<AiFlow control={ai}/>}
+    {!noWorkspace&&!showFirstRun&&<AiFlow control={ai}/>}
+    {sidePanels.open==='health'&&health&&<HealthSheet report={health} busy={submitting||pickerBusy} onClose={()=>closePanel('health')} onRefresh={()=>onHealthRefresh?.()} onSample={()=>{closePanel('health');void openSample();}}/>}
     {!noWorkspace&&<>
 
     <details ref={advanced} className="workspace-advanced" hidden={!SHOW_ADVANCED_MODE&&!advancedRevealed} onToggle={event=>{const el=event.currentTarget as HTMLDetailsElement;if(SHOW_ADVANCED_MODE){rememberView({panels:{advanced:el.open}});return;}if(el.open||!advancedRevealed)return;const back=revealReturn.current;revealReturn.current=null;pendingReveal.current=null;if(back?.isConnected&&!el.contains(back))back.focus();else document.querySelector<HTMLElement>('[data-testid="ai-flow-field"]')?.focus();setAdvancedRevealed(false);}}><summary>Advanced mode · legacy authoring and settings</summary><button className="confirm" onClick={()=>{setLegacyCanvas(value=>!value);if(advanced.current)advanced.current.open=false;}}>{legacyCanvas?'Return to contextual canvas':'Show legacy canvas controls'}</button>

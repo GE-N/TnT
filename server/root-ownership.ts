@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { linkSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
-import { link, lstat, mkdir, open, readFile, rename, rm, type FileHandle } from 'node:fs/promises';
+import { chmod, link, lstat, mkdir, open, readFile, rename, rm, type FileHandle } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -134,6 +134,8 @@ async function prepareRoot(root: string): Promise<string> {
     if (errno(error) !== 'ENOENT') throw error;
   }
   await mkdir(directory, { recursive: true });
+  // Other accounts on this Mac must not read workspaces, run logs, or AI config.
+  await chmod(directory, 0o700);
   return directory;
 }
 

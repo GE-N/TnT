@@ -9,16 +9,43 @@ import { InspectionCleanupError, type Inspector } from './picker.js';
 
 const exec = promisify(execFile);
 export type MaestroDependencies={spawn?:typeof spawn;kill?:typeof process.kill;schedule?:typeof setTimeout;unschedule?:typeof clearTimeout;pause?:typeof delay;environment?:()=>Promise<NodeJS.ProcessEnv>;file?:string;prepareProcess?:()=>Promise<void>|void;cancelProcess?:()=>Promise<void>|void;noteProcess?:(pid:number)=>Promise<void>|void};
+
+/** The project-local binary, unless MAESTRO_BIN names another executable. */
+export function maestroBinary(env: NodeJS.ProcessEnv = process.env) {
+  return env.MAESTRO_BIN || resolve('.tnt/tools/maestro/bin/maestro');
+}
+
+/**
+ * Same Java discovery the runner uses: JAVA_HOME when it contains bin/java,
+ * otherwise `/usr/libexec/java_home -v 17`. Does not start a test.
+ */
+export async function resolveJavaHome(env: NodeJS.ProcessEnv, run: (file: string, args: string[]) => Promise<{stdout: string}>, canAccess: (path: string) => Promise<void>): Promise<string> {
+  let java = env.JAVA_HOME;
+  try {
+    if (!java) throw new Error('JAVA_HOME is unset.');
+    await canAccess(resolve(java, 'bin/java'));
+  } catch {
+    java = (await run('/usr/libexec/java_home', ['-v', '17'])).stdout.trim();
+  }
+  if (!java) throw new Error('Java 17+ was not found.');
+  return java;
+}
+
+/** Environment passed to Maestro. Analytics stay off. No secrets are added. */
+export function maestroEnvironment(env: NodeJS.ProcessEnv, javaHome: string): NodeJS.ProcessEnv {
+  return {
+    HOME: env.HOME, PATH: env.PATH, TMPDIR: env.TMPDIR, JAVA_HOME: javaHome,
+    MAESTRO_CLI_NO_ANALYTICS: '1', MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED: 'true',
+  };
+}
+
 export function createMaestro(dependencies:MaestroDependencies={}): Maestro & Inspector {
   const spawnProcess=dependencies.spawn??spawn;const kill=dependencies.kill??process.kill;const schedule=dependencies.schedule??setTimeout;const unschedule=dependencies.unschedule??clearTimeout;const pause=dependencies.pause??delay;
-  const file = dependencies.file??process.env.MAESTRO_BIN ?? resolve('.tnt/tools/maestro/bin/maestro');
+  const file = dependencies.file??maestroBinary();
   async function environment():Promise<NodeJS.ProcessEnv> {
     if(dependencies.environment)return dependencies.environment();
-    let java = process.env.JAVA_HOME;
-    try { if (!java) throw new Error(); await access(resolve(java, 'bin/java')); }
-    catch { java = (await exec('/usr/libexec/java_home', ['-v', '17'])).stdout.trim(); }
-    return { HOME: process.env.HOME, PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, JAVA_HOME: java,
-      MAESTRO_CLI_NO_ANALYTICS: '1', MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED: 'true' };
+    const java = await resolveJavaHome(process.env, (command, args) => exec(command, args), path => access(path));
+    return maestroEnvironment(process.env, java);
   }
   return {
     async version() {

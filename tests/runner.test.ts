@@ -69,9 +69,23 @@ test('the local HTTP boundary rejects foreign origins and untrusted launch reque
     const address = server.address();
     assert.ok(address && typeof address !== 'string');
     const base = 'http://127.0.0.1:' + address.port;
-    const status = await (await fetch(base + '/api/status')).json();
+    const statusResponse = await fetch(base + '/api/status');
+    assert.equal(statusResponse.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(statusResponse.headers.get('x-frame-options'), 'DENY');
+    assert.equal(statusResponse.headers.get('referrer-policy'), 'no-referrer');
+    assert.equal(statusResponse.headers.get('cross-origin-resource-policy'), 'same-origin');
+    assert.match(statusResponse.headers.get('content-security-policy') ?? '', /frame-ancestors 'none'/);
+    const status = await statusResponse.json();
     assert.equal(status.ready, true);
     assert.deepEqual(status.devices, []);
+    const crossSite = await fetch(base + '/api/status', {headers: {'sec-fetch-site': 'cross-site'}});
+    assert.equal(crossSite.status, 403);
+    const spoofedHost = await new Promise<number | undefined>((resolve, reject) => {
+      const call = request({hostname: '127.0.0.1', port: address.port, path: '/api/status', headers: {host: 'evil.example'}}, response => { response.resume(); resolve(response.statusCode); });
+      call.on('error', reject);
+      call.end();
+    });
+    assert.equal(spoofedHost, 403);
     const foreign = await fetch(base + '/api/launches', { method: 'POST', headers: { Origin: 'https://foreign.example', 'Content-Type': 'application/json', 'X-TnT-Token': status.token }, body: '{}' });
     assert.equal(foreign.status, 403);
     const noToken = await fetch(base + '/api/launches', { method: 'POST', headers: { Origin: base, 'Content-Type': 'application/json' }, body: '{}' });
