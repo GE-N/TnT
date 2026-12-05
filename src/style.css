@@ -1246,3 +1246,41 @@ input:disabled,select:disabled,textarea:disabled{color:var(--muted);background:v
 .unused-connections-row strong{display:block;font-size:13px;font-weight:600;line-height:20px;color:#253041}
 .unused-connections-row span{display:block;margin-top:2px;color:#5f6368;font-size:12px;line-height:16px}
 .unused-connections-empty{margin:16px 0 0;color:#253041;font-size:13px;line-height:20px}
+
+.mac-status{display:inline-flex;align-items:center;gap:8px;margin:8px 0 0 4px;padding:2px 8px 2px 2px;border:0;border-radius:8px;background:#eef1f4;box-shadow:none;color:#253041;font-size:13px;font-weight:500;line-height:20px;text-decoration:underline;text-underline-offset:3px}
+.mac-status:hover,.mac-status:disabled{border:0;background:#eef1f4}
+.mac-status i{width:8px;height:8px;border-radius:50%;background:#1f9d55;flex:none}
+.mac-status.is-attention i{background:#e09a2b}
+.mac-status:focus-visible{outline:none;text-decoration:underline}
+
+.health-stage{position:fixed;inset:0;z-index:4;display:flex;align-items:center;justify-content:center;padding:96px 24px 96px;background-color:#eef1f4;background-image:radial-gradient(#c5ced8 1.1px,transparent 1.1px);background-size:22px 22px}
+.health-card{width:min(460px,100%);padding:28px 28px 18px;border:1px solid #e6e9ee;border-radius:18px;background:#fff;box-shadow:0 18px 50px #2530411f;color:#253041}
+.health-kicker{margin:0;color:#8b95a3;font-size:11px;font-weight:650;letter-spacing:.16em;text-transform:uppercase}
+.health-card h2{margin:8px 0 8px;font-size:28px;font-weight:650;letter-spacing:-.4px;line-height:1.15}
+.health-intro{margin:0 0 8px;color:#667085;font-size:14px;line-height:1.45}
+.health-rows{margin:8px 0 0;padding:0;list-style:none}
+.health-row{display:grid;grid-template-columns:28px minmax(0,1fr) 28px;gap:12px;align-items:start;padding:14px 0;border-top:1px solid #e6e9ee}
+.health-glyph{display:flex;color:#3d4b5c}
+.health-glyph svg,.health-action svg,.health-sheet-actions svg{width:20px;height:20px;display:block}
+.health-copy{display:flex;flex-direction:column;gap:2px;min-width:0}
+.health-copy strong{font-size:14px;font-weight:650;line-height:1.3}
+.health-copy span{color:#667085;font-size:13px;line-height:1.4}
+.health-fix{color:#667085}
+.health-mark{display:flex;justify-content:flex-end;padding-top:2px}
+.health-mark svg{width:22px;height:22px;display:block}
+.health-row.is-ok .health-mark{color:#1f9d55}
+.health-row.is-missing .health-mark{color:#d23b32}
+.health-row.is-optional .health-mark{color:#e09a2b}
+.health-actions,.health-sheet-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px 18px;margin-top:4px;padding-top:14px;border-top:1px solid #e6e9ee}
+.health-action{display:inline-flex;align-items:center;gap:8px;min-height:36px;margin:0;padding:0;border:0;border-radius:0;background:transparent;box-shadow:none;color:#667085;font-size:14px;font-weight:500}
+.health-action:hover:not(:disabled),.health-action:disabled{border:0;background:transparent}
+.health-action:disabled{color:#9aa3af;cursor:default}
+.health-action-primary{color:#253041;font-weight:600}
+.health-action:focus-visible,.health-sheet-close:focus-visible{outline:none;text-decoration:underline;text-underline-offset:3px}
+.health-sheet{position:fixed;top:84px;right:24px;z-index:20;display:flex;flex-direction:column;width:min(380px,calc(100vw - 48px));max-height:calc(100dvh - 120px);padding:18px 20px 12px;overflow:auto;border:1px solid #e6e9ee;border-radius:18px;background:#fff;box-shadow:0 18px 50px #2530411f;color:#253041}
+.health-sheet-head{display:flex;align-items:flex-start;gap:12px}
+.health-sheet-head h2{margin:0;font-size:18px;font-weight:650;letter-spacing:-.2px}
+.health-sheet-head p{margin:4px 0 0;color:#667085;font-size:13px;line-height:1.4}
+.health-sheet-head>div{flex:1;min-width:0}
+.health-sheet-close{display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;margin:0;padding:0;border:0;border-radius:8px;background:transparent;box-shadow:none;color:#667085;font-size:20px;line-height:1}
+.health-sheet-close:hover{background:#f3f5f7;color:#253041}

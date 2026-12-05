@@ -1,4 +1,5 @@
 import {AuthoringHttpError} from './authoring/errors.js';
+import {aiHealthFromService, collectHealth} from './health.js';
 import {decodeAuthoringJson} from './authoring/schema.js';
 import {REQUEST_LIMIT} from './authoring/types.js';
 import {AiHttpError} from './ai/errors.js';
@@ -55,6 +56,18 @@ export function createApiHandler(runner: ReturnType<typeof createRunner>, artifa
       if (request.headers['x-tnt-token'] !== token) return json(403, { error: 'Refresh the workbench to establish a runner session.' });
       if ((request.method === 'POST' || request.method === 'PUT') && request.headers.origin !== `http://${host}`) return json(403, { error: 'A same-origin workbench request is required.' });
       if ((request.method === 'POST' || request.method === 'PUT') && !request.headers['content-type']?.startsWith('application/json')) return json(415, { error: 'Send JSON.' });
+      if (request.method === 'GET' && url.pathname === '/api/health') {
+        const [report, onboarding, library] = await Promise.all([
+          collectHealth({devices: () => runner.devices(), ai: ai ? () => aiHealthFromService(ai) : undefined}),
+          scenarios ? scenarios.onboarding() : Promise.resolve({dismissed: false}),
+          scenarios ? scenarios.listWorkspaces('') : Promise.resolve({items: [] as {id: string}[], unreadable: 0}),
+        ]);
+        return json(200, {...report, dismissed: onboarding.dismissed, workspaceCount: library.items.length});
+      }
+      if (scenarios && request.method === 'POST' && url.pathname === '/api/health/dismiss') {
+        await readJson(request, 1_000);
+        return json(200, await scenarios.dismissOnboarding());
+      }
       if(url.pathname.startsWith('/api/knowledge/')){
         ensureKnowledge();
         if(!knowledgeService)return json(503,{code:'KNOWLEDGE_UNAVAILABLE',error:'Knowledge service is unavailable.'});
@@ -134,6 +147,7 @@ export function createApiHandler(runner: ReturnType<typeof createRunner>, artifa
         if (request.method === 'POST' && url.pathname === '/api/workspaces/import/review') return json(200, await scenarios.reviewWorkspacePackage(await readJson(request,2_300_000)));
         if (request.method === 'POST' && url.pathname === '/api/workspaces/import') return json(200, await scenarios.importWorkspace(await readJson(request,2_300_000)));
         if (request.method === 'POST' && url.pathname === '/api/workspaces/copy') return json(200, await scenarios.copyWorkspace(await readJson(request)));
+        if (request.method === 'POST' && url.pathname === '/api/workspaces/sample') return json(200, await scenarios.createSampleWorkspace());
         if (request.method === 'POST' && url.pathname === '/api/scenarios/duplicate') return json(200, await scenarios.duplicateScenario(await readJson(request)));
         if (request.method === 'POST' && url.pathname === '/api/workspaces/draft') return json(200, await scenarios.createDraftWorkspace(await readJson(request,17_000_000)));
         const draftDiscard = /^\/api\/workspaces\/([0-9a-f-]{36})\/draft\/discard$/.exec(url.pathname);
