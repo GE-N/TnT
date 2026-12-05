@@ -5,8 +5,8 @@ import {runnerClient} from './runner-client.js';
 import type {Workspace} from '../server/scenarios.js';
 import type {WorkspaceLibrary} from '../server/workspace-store.js';
 
-type Action={kind:'trash';id:string;name:string}|{kind:'restore';id:string}|{kind:'import';name:string;package:WorkspacePackage;filename?:string}|{kind:'open';id:string}|{kind:'new'|'copy';name:string}|{kind:'rename';name:string};
-type IconName='document'|'search'|'chevron'|'arrow'|'copy'|'save'|'plus'|'close'|'check'|'more'|'warning'|'gear';
+type Action={kind:'trash';id:string;name:string}|{kind:'restore';id:string}|{kind:'import';name:string;package:WorkspacePackage;filename?:string}|{kind:'open';id:string}|{kind:'new'|'copy';name:string}|{kind:'rename';name:string}|{kind:'sample'};
+type IconName='document'|'search'|'chevron'|'arrow'|'copy'|'save'|'plus'|'close'|'check'|'more'|'warning'|'gear'|'monitor';
 function WorkspaceIcon({name}:{name:IconName}){
  const paths:Record<IconName,ReactNode>={
   document:<><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6M8 13h8M8 17h6"/></>,
@@ -18,6 +18,7 @@ function WorkspaceIcon({name}:{name:IconName}){
   plus:<path d="M12 5v14M5 12h14"/>,close:<path d="m6 6 12 12M6 18 18 6"/>,check:<path d="m5 12 4 4L19 6"/>,
   warning:<><path d="M12 3 2.5 20h19L12 3Z"/><path d="M12 9v5"/><path d="M12 17h.01"/></>,
   gear:<><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></>,
+  monitor:<><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></>,
  };
  return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{paths[name]}</svg>;
 }
@@ -25,7 +26,7 @@ function workspaceDate(value:string){
  const date=new Date(value);const today=new Date();const yesterday=new Date(today);yesterday.setDate(today.getDate()-1);
  return date.toDateString()===today.toDateString()?'Today':date.toDateString()===yesterday.toDateString()?'Yesterday':date.toLocaleDateString(undefined,{month:'short',day:'numeric',...(date.getFullYear()!==today.getFullYear()?{year:'numeric' as const}:{})});
 }
-export function WorkspaceManager({token,id,name,status,statusNote,busy,blocked,dirty,onAction,onSave,onPrepare,recovery,notice,openSignal,onExport,empty=false,imported=false,onRecover,recoveryOpen=false,onOpenSettings}:{token:string;id:string;name:string;status:string;statusNote?:string;busy:boolean;blocked:boolean;dirty:boolean;onAction:(action:Action,saved?:Workspace,options?:{discard?:boolean})=>Promise<void>;onSave:()=>Promise<Workspace>;onPrepare:(action:Action)=>Promise<Workspace|undefined>;recovery:boolean;notice?:string;openSignal?:number;onExport:(options:ExportOptions)=>Promise<PackageResult>;empty?:boolean;imported?:boolean;onRecover?:(button:HTMLButtonElement)=>void;recoveryOpen?:boolean;onOpenSettings?:()=>void}){
+export function WorkspaceManager({token,id,name,status,statusNote,busy,blocked,dirty,onAction,onSave,onPrepare,recovery,notice,openSignal,onExport,empty=false,imported=false,onRecover,recoveryOpen=false,onOpenSettings,onCheckMac,macStatus}:{token:string;id:string;name:string;status:string;statusNote?:string;busy:boolean;blocked:boolean;dirty:boolean;onAction:(action:Action,saved?:Workspace,options?:{discard?:boolean})=>Promise<void>;onSave:()=>Promise<Workspace>;onPrepare:(action:Action)=>Promise<Workspace|undefined>;recovery:boolean;notice?:string;openSignal?:number;onExport:(options:ExportOptions)=>Promise<PackageResult>;empty?:boolean;imported?:boolean;onRecover?:(button:HTMLButtonElement)=>void;recoveryOpen?:boolean;onOpenSettings?:()=>void;onCheckMac?:()=>void;macStatus?:{label:string;tone:'ok'|'attention'}}){
  const [panel,setPanel]=useState<'compact'|'library'|'rename'|'new'|'copy'|'export'|'import'|'trash'|'delete'>();
  const [droppedFiles,setDroppedFiles]=useState<File[]|undefined>();const [fileDrag,setFileDrag]=useState(false);
  const [deleteTarget,setDeleteTarget]=useState<{id:string;name:string}>();
@@ -142,6 +143,7 @@ export function WorkspaceManager({token,id,name,status,statusNote,busy,blocked,d
    </button>
    {onRecover&&<span ref={recoveryHost} className="workspace-draft-warning-host"><button type="button" className="workspace-draft-warning" aria-label="Recovered draft" aria-haspopup="dialog" aria-expanded={recoveryOpen} title="Recovered draft" onClick={event=>{event.stopPropagation();onRecover(event.currentTarget);}}><WorkspaceIcon name="warning"/></button></span>}
   </div>
+  {macStatus&&<button type="button" className={'mac-status '+(macStatus.tone==='ok'?'is-ready':'is-attention')} data-testid="mac-status" onClick={()=>onCheckMac?.()}><i aria-hidden="true"/>{macStatus.label}</button>}
   {panel&&<><div className={'workspace-management-backdrop '+(panel==='library'||panel==='trash'||panel==='delete'||formPanel||transferPanel||switchFailure?'dimmed':'')} onPointerDown={()=>{if(panel==='compact'&&!switchFailure)close();}}/><div ref={surface} role="dialog" aria-modal="true" aria-label={panel==='library'?'All workspaces':'Workspace manager'} className={'workspace-management-surface '+(panel==='library'||panel==='trash'||transferPanel?'expanded':'compact')} onDragOver={event=>{if(panel==='library'&&isFileDrag(event)){event.preventDefault();event.dataTransfer.dropEffect='copy';setFileDrag(true);}}} onDragLeave={()=>setFileDrag(false)} onDrop={event=>{if(panel==='library'&&isFileDrag(event)){event.preventDefault();setFileDrag(false);setDroppedFiles(Array.from(event.dataTransfer.files));setPanel('import');}}} onKeyDown={event=>{
    if(event.key==='Escape'){if(busy||working)return;event.preventDefault();event.stopPropagation();if(confirmDiscard){setConfirmDiscard(false);setError('');}else if(switchFailure){setSwitchFailure(undefined);setError('');}else if(panel==='delete'){cancelDelete();}else close();}
    if(event.key==='Tab'){const controls=Array.from(event.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled),input:not(:disabled):not([type=file]),summary'));const first=controls[0],last=controls.at(-1);if(event.shiftKey&&document.activeElement===first){event.preventDefault();last?.focus();}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first?.focus();}}
@@ -179,6 +181,8 @@ export function WorkspaceManager({token,id,name,status,statusNote,busy,blocked,d
      <button className="workspace-command" disabled={busy||!token} onClick={()=>{setDroppedFiles(undefined);setPanel('import');}}><WorkspaceIcon name="document"/><span>Import workspace…</span></button>
      {panel==='library'&&<button className="workspace-command" disabled={busy||blocked||empty} onClick={startRename}><WorkspaceIcon name="document"/><span>Rename workspace</span></button>}
      <button className="workspace-command" disabled={busy||blocked||empty} onClick={startCopy}><WorkspaceIcon name="copy"/><span>Save a copy</span></button>
+     <button type="button" className="workspace-command" data-testid="check-this-mac" disabled={busy} onClick={()=>{onCheckMac?.();close();}}><WorkspaceIcon name="monitor"/><span>Check this Mac</span></button>
+     <button type="button" className="workspace-command" data-testid="new-from-sample" disabled={busy||blocked} onClick={event=>{switchOpener.current=event.currentTarget;void choose({kind:'sample'});}}><WorkspaceIcon name="document"/><span>New from sample</span></button>
     </div>
     <div className="workspace-trash-commands">{id&&<button className="workspace-command workspace-danger" disabled={busy||blocked||working} onClick={event=>startDelete({id,name},event.currentTarget)}>Delete workspace</button>}<button className="workspace-command" disabled={working} onClick={()=>{setError('');setPanel('trash');}}>Trash</button></div>
     <footer className="workspace-manager-footer"><button className="workspace-command" disabled={busy||blocked} onClick={startNew}><WorkspaceIcon name="plus"/><span>New workspace</span></button><button type="button" className="workspace-command workspace-settings" data-testid="workspace-settings" disabled={working} onClick={()=>{onOpenSettings?.();close();}}><WorkspaceIcon name="gear"/><span>Settings</span><span className="ws-settings-kbd">⌘,</span></button><small>On this computer · Autosave</small></footer>

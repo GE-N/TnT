@@ -1,4 +1,6 @@
 import {createAuthoring} from './authoring/index.js';
+import {dismissOnboarding, readOnboarding} from './onboarding.js';
+import {loadBundledSample} from './sample-project.js';
 import {protectRunEvidence,verifyEvidence,redact,removeRunEvidence,assertEvidenceRoot} from './run-script-evidence.js';
 import {mapScriptResults} from './run-script-results.js';
 import {EVIDENCE_SCRUB_FAILED,type ScriptRunResults} from './run-script-contract.js';
@@ -163,6 +165,12 @@ export function createScenarios(options: { root: string; runner: ReturnType<type
     async saveView(id:string,view:unknown){return workspaceStore.saveView(id,view);},
     async session(){return workspaceStore.session();},
     async setSession(id:string|null){return workspaceStore.setSession(id);},
+    async onboarding(){return readOnboarding(options.root);},
+    async dismissOnboarding(){return dismissOnboarding(options.root);},
+    async createSampleWorkspace(){
+      const sample=loadBundledSample();
+      return workspaceStore.importCopy(authoredWorkspace({name:sample.name,yaml:sample.yaml,flows:sample.flows,canvas:sample.canvas,scenarios:sample.scenarios}));
+    },
     async listTrash(){return workspaceStore.listTrash();},
     async trashWorkspace(id:string){if(deleting.has(id))throw new Error('This workspace is already moving to Trash. Wait and retry.');if(activeWorkspaces.has(id)||batches.activeWorkspaceId===id)throw new Error('Active execution blocks deletion of this workspace. Wait for execution and cleanup; no run was cancelled.');deleting.add(id);try{return await workspaceStore.trash(id);}finally{deleting.delete(id);}},
     async restoreWorkspace(id:string){return workspaceStore.restore(id);},
