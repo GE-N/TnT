@@ -26,6 +26,12 @@ export function createApiHandler(runner: ReturnType<typeof createRunner>, artifa
   const knowledgeRoot=dirname(artifactDirectory);
   const ensureKnowledge=()=>{knowledgeService??=scenarios?createKnowledgeService({root:knowledgeRoot,renderHtml:renderKnowledgeHtml}):undefined;return knowledgeService;};
   return async (request: IncomingMessage, response: ServerResponse) => {
+    // The workbench is a local origin. These headers apply to the API, the reader, and the UI shell.
+    response.setHeader('X-Content-Type-Options', 'nosniff');
+    response.setHeader('X-Frame-Options', 'DENY');
+    response.setHeader('Referrer-Policy', 'no-referrer');
+    response.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    response.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
     const json = (status: number, value: unknown) => {
       response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
       response.end(JSON.stringify(value));

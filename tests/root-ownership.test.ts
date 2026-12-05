@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { access, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { hostname, tmpdir } from 'node:os';
@@ -44,6 +44,17 @@ async function deadPid() {
   assert.equal(typeof child.pid, 'number');
   return child.pid as number;
 }
+
+test('the workspace root is not readable by other accounts', async () => {
+  await withRoot(async root => {
+    await mkdir(root, {recursive: true, mode: 0o755});
+    const owned = await acquireRootOwnership(root);
+    try {
+      const stat = await lstat(root);
+      assert.equal(stat.mode & 0o077, 0);
+    } finally { await owned.release(); }
+  });
+});
 
 test('exactly one of two same-time acquires owns the root, and the loser gets no guard', async () => {
   await withRoot(async root => {
