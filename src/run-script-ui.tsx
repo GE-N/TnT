@@ -18,7 +18,7 @@ export function ReservedInline({reason}:{reason:Extract<ScriptBlockReason,{kind:
   return <p className="script-inline-error" data-testid={testId} role="alert">✕ {reason.message}{reason.kind==='reserved-variable'&&reason.line?' · line '+reason.line:''}</p>;
 }
 
-export function ScriptStepRow({row,view,reveal,open,runLocked,stepNumber,afterLast=false,canMoveUp,canMoveDown,onOpen,onMove,onDelete}:{row:ScriptRecord;view:ScriptRowView;reveal:boolean;open:boolean;runLocked:boolean;stepNumber:number;afterLast?:boolean;canMoveUp:boolean;canMoveDown:boolean;onOpen:()=>void;onMove:(direction:-1|1)=>void;onDelete:()=>void}){
+export function ScriptStepRow({row,view,reveal,open,runLocked,stepNumber,afterLast=false,canMoveUp,canMoveDown,onOpen,onMove,onDelete,quiet=false}:{row:ScriptRecord;view:ScriptRowView;reveal:boolean;open:boolean;runLocked:boolean;stepNumber:number;afterLast?:boolean;canMoveUp:boolean;canMoveDown:boolean;onOpen:()=>void;onMove:(direction:-1|1)=>void;onDelete:()=>void;quiet?:boolean}){
   const preview=scriptFirstLine(row.source);
   const failed=view.tone==='failed';
   const showBlock=!!view.block&&(reveal||view.block.kind==='untrusted'||view.block.kind==='stale-anchor'||view.block.kind==='draft-anchor');
@@ -32,7 +32,7 @@ export function ScriptStepRow({row,view,reveal,open,runLocked,stepNumber,afterLa
     {!view.trustUnknown&&view.trust.origin==='imported'&&!view.trust.trusted&&<p className="script-untrusted" data-testid="script-not-trusted">⚠ Not trusted on this Mac</p>}
     {failed&&<p className="script-inline-error" data-testid="script-error-reason" role="alert">✕ Script failed: <RedactedText text={view.message||'Script failed'}/> · scenario stopped</p>}
     {showBlock&&view.block&&view.block.kind!=='untrusted'&&<p className="script-inline-error" role="alert">✕ {view.blockText??view.block.message}</p>}
-    {!runLocked&&<StepActionsMenu className="script-row-actions" label={'Script actions '+row.label} items={[{label:'↑ Move up',ariaLabel:'Move '+row.label+' up',disabled:!canMoveUp,onSelect:()=>onMove(-1)},{label:'↓ Move down',ariaLabel:'Move '+row.label+' down',disabled:!canMoveDown,onSelect:()=>onMove(1)},{label:'Delete',ariaLabel:'Delete '+row.label,className:'visit-step-delete',onSelect:onDelete}]}/>}
+    {!runLocked&&!quiet&&<StepActionsMenu className="script-row-actions" label={'Script actions '+row.label} items={[{label:'↑ Move up',ariaLabel:'Move '+row.label+' up',disabled:!canMoveUp,onSelect:()=>onMove(-1)},{label:'↓ Move down',ariaLabel:'Move '+row.label+' down',disabled:!canMoveDown,onSelect:()=>onMove(1)},{label:'Delete',ariaLabel:'Delete '+row.label,className:'visit-step-delete',onSelect:onDelete}]}/>}
   </div>;
 }
 
@@ -44,7 +44,7 @@ export function ScriptEditor({row,view,sourceWorkspace,stepNumber,afterLast=fals
   const readOnly=trustUnknown||(view.trust.origin==='imported'&&!view.trust.trusted);
   const showResult=running||view.tone==='passed'||view.tone==='failed'||view.tone==='not-run';
   const place=afterLast?'after the last step':'before step '+stepNumber;
-  const title=showResult&&!editing?'Run script · '+row.label:'Run script · '+place;
+  const title=row.flow?row.label:(showResult&&!editing?'Run script · '+row.label:'Run script · '+place);
   const remaining=Math.max(0,untrustedLeft-1);
   const nameRef=useRef<HTMLInputElement>(null);
   const editorRef=useRef<HTMLElement>(null);
@@ -145,6 +145,7 @@ export type RunScriptModel={
   trustBlockCount:number;
   trustLoadFailed?:boolean;
   sourceWorkspace?:ScriptSourceWorkspace;
+  flowRows?:ScriptRecord[];
   onAdd:(anchor:ScriptAnchor)=>string;
   onUpdate:(rowId:string,patch:{label?:string;source?:string})=>void;
   onMove:(rowId:string,direction:-1|1,stepCount:number,fingerprintAt:(index:number)=>string)=>void;

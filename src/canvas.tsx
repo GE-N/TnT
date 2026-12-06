@@ -454,7 +454,7 @@ export function CanvasEditor({graph,onChange,catalog,diagnostics,pathId,onPathCh
  function endDrag(){dragging.current=undefined;setDropTarget(undefined);}
  const discardedVisit=useRef('');
  useEffect(()=>{if(newStep||!discardedVisit.current)return;const visitId=discardedVisit.current;discardedVisit.current='';Array.from(document.querySelectorAll<HTMLElement>('[data-visit-id]')).find(element=>element.dataset.visitId===visitId)?.querySelector<HTMLButtonElement>('.add-visit-step')?.focus();},[newStep]);
- const [expandedRow,setExpandedRow]=useState('');const [openScriptId,setOpenScriptId]=useState('');const [inspectorYielded,setInspectorYielded]=useState(false);const [panelOpen,setPanelOpen]=useState(false);const scriptOpener=useRef<HTMLElement|null>(null);const restoreScriptFocus=useRef(false);const scenarioTrigger=useRef<HTMLButtonElement>(null);const scenarioPanelId=useId();const panelOpenRef=useRef(false);const notifyScenarioPanel=useRef(onScenarioPanelChange);panelOpenRef.current=panelOpen;notifyScenarioPanel.current=onScenarioPanelChange; const [scriptUndo,setScriptUndo]=useState<{text:string;rows:ScriptRow[];kind:'deleted'|'moved';rowId:string;index:number;at:number}|undefined>();const [announcement,setAnnouncement]=useState('');
+ const [expandedRow,setExpandedRow]=useState('');const [openScriptId,setOpenScriptId]=useState('');const [inspectorYielded,setInspectorYielded]=useState(false);const [panelOpen,setPanelOpen]=useState(false);const scriptOpener=useRef<HTMLElement|null>(null);const flowPrompt=useRef('');const restoreScriptFocus=useRef(false);const scenarioTrigger=useRef<HTMLButtonElement>(null);const scenarioPanelId=useId();const panelOpenRef=useRef(false);const notifyScenarioPanel=useRef(onScenarioPanelChange);panelOpenRef.current=panelOpen;notifyScenarioPanel.current=onScenarioPanelChange; const [scriptUndo,setScriptUndo]=useState<{text:string;rows:ScriptRow[];kind:'deleted'|'moved';rowId:string;index:number;at:number}|undefined>();const [announcement,setAnnouncement]=useState('');
  const [stepListFocus,setStepListFocus]=useState<{visitId:string;id:string}>();const [bindOpen,setBindOpen]=useState(false);
  useEffect(()=>{setScriptUndo(undefined);},[scenarioId]);
  const [nodeInfoId,setNodeInfoId]=useState('');const [yamlHost,setYamlHost]=useState(false);const [yamlOpen,setYamlOpen]=useState(false);const yamlOpener=useRef<HTMLElement|null>(null);
@@ -867,9 +867,19 @@ export function CanvasEditor({graph,onChange,catalog,diagnostics,pathId,onPathCh
   const system=visitOperations(graph,path,visitIndex).some(id=>{const test=screen?.tests.find(item=>item.id===id);return !!test&&(test.role==='setup'||test.role==='handler'||test.reference.kind==='setup'||test.reference.kind==='handler');});
   return !(system&&!ordered.some(step=>step.visitId===visitId));
  }
+ function scriptById(id:string){return runScripts?.rows.find(item=>item.id===id)??runScripts?.flowRows?.find(item=>item.id===id);}
+ function renderFlowScripts(visitId:string){
+  if(!runScripts?.flowRows?.length||!graph||!path)return null;
+  const visits=routeVisits(graph,path);
+  if(visits.findIndex(visit=>visit.id===visitId)!==visits.length-1)return null;
+  return runScripts.flowRows.map(row=>{
+   const view={...scriptRowView(row,[row],orderedSteps(),runScripts.trust,runScripts.results,runScripts.running,runScripts.passedRun,runScripts.executionOrder),trustUnknown:!!runScripts.trustLoadFailed};
+   return <ScriptStepRow key={row.id} row={row} view={view} reveal={runScripts.revealBlocks} open={openScriptId===row.id} runLocked={runLocked} stepNumber={orderedSteps().length} quiet canMoveUp={false} canMoveDown={false} onOpen={()=>{const opener=document.activeElement;if(opener instanceof HTMLElement)scriptOpener.current=opener;setOpenScriptId(row.id);}} onMove={()=>{}} onDelete={()=>{}}/>;
+  });
+ }
  function closeScript(){
-  const row=runScripts?.rows.find(item=>item.id===openScriptId);
-  if(row&&!row.source.trim())runScripts?.onDelete(row.id);
+  const row=scriptById(openScriptId);
+  if(row&&!row.flow&&!row.source.trim())runScripts?.onDelete(row.id);
   restoreScriptFocus.current=true;setInspectorYielded(false);setOpenScriptId('');
  }
  function closeScenarioPanel(){
@@ -890,6 +900,12 @@ export function CanvasEditor({graph,onChange,catalog,diagnostics,pathId,onPathCh
   const target=opener?.isConnected?opener:document.querySelector<HTMLElement>('.floating-inspector .visit-section-heading');
   target?.focus();
  },[openScriptId]);
+ useEffect(()=>{
+  const first=runScripts?.flowRows?.[0];
+  if(!first||runScripts?.trustLoadFailed||flowPrompt.current===first.id)return;
+  flowPrompt.current=first.id;
+  setOpenScriptId(current=>scriptById(current)?current:first.id);
+ },[runScripts?.flowRows,runScripts?.trustLoadFailed]);
  function stepRunStatus(visitId:string,testId:string){
   const base=runView?.stepStatus(visitId,testId);
   if(!runScripts)return base;
@@ -923,7 +939,7 @@ export function CanvasEditor({graph,onChange,catalog,diagnostics,pathId,onPathCh
  </details>
  </div>;})}
  {edge&&<button aria-label={'Add action to connection '+edge.responseCondition} disabled={operations.length>=30||node.tests.length>=600} onClick={()=>perform(()=>addAction(screenId,edge.id))}>Add action</button>}
- {!edge&&<>{!scenarioMode&&graph!.edges.filter(edge=>edge.from===screenId&&edge.actionTestIds!==undefined).map(edge=><div key={edge.id}>{renderChecks(screenId,edge.id)}</div>)}{visit&&renderAnchored(pendingScripts(visit.id),orderedSteps().length,visit.id)}{visit?(!runLocked&&<AddStepMenu disabled={!!newStep||operations.length>=30||node.tests.length>=600} includeScript={offersScript(visit.id)} onAdd={command=>perform(()=>addVisitStep(visit.id,command))}/>):<><button aria-label={'Add action to '+node.title} disabled={operations.length>=30||node.tests.length>=600} onClick={()=>perform(()=>addAction(screenId,undefined,visitIndex))}>Add action</button>
+ {!edge&&<>{!scenarioMode&&graph!.edges.filter(edge=>edge.from===screenId&&edge.actionTestIds!==undefined).map(edge=><div key={edge.id}>{renderChecks(screenId,edge.id)}</div>)}{visit&&renderAnchored(pendingScripts(visit.id),orderedSteps().length,visit.id)}{visit&&renderFlowScripts(visit.id)}{visit?(!runLocked&&<AddStepMenu disabled={!!newStep||operations.length>=30||node.tests.length>=600} includeScript={offersScript(visit.id)} onAdd={command=>perform(()=>addVisitStep(visit.id,command))}/>):<><button aria-label={'Add action to '+node.title} disabled={operations.length>=30||node.tests.length>=600} onClick={()=>perform(()=>addAction(screenId,undefined,visitIndex))}>Add action</button>
  <button aria-label={'Add check to '+node.title} disabled={operations.length>=30||node.tests.length>=600} onClick={()=>perform(()=>addCheck(screenId,visitIndex))}>Add check</button></>}
 {scenarioMode&&!visit&&scenarioId&&node.tests.some(test=>isAuthored(test)&&!visibleOperation(test))&&<details className="unused-operations"><summary>Use existing actions/checks</summary>{node.tests.filter(test=>isAuthored(test)&&!visibleOperation(test)).map(test=><div key={test.id}><p>{canvasTestLabel(test)}</p>{membershipControl(test)}</div>)}</details>}
 </>}
@@ -1035,7 +1051,7 @@ export function CanvasEditor({graph,onChange,catalog,diagnostics,pathId,onPathCh
  {error&&!infoScreen&&<div className="notice error" role="alert">{error}</div>}
  {yamlHost&&yaml!==undefined&&onYamlChange&&createPortal(<FloatingCard open={yamlOpen} label="YAML" position={cards?.yaml} onPosition={position=>onCardPosition?.('yaml',position)} opener={yamlOpener.current} onClose={()=>setYamlOpen(false)}><YamlEditor yaml={yaml} onChange={onYamlChange} disabled={disabled||runLocked} inputId="yaml-card" deletionWarnings={yamlDeletionWarnings} onDelete={onYamlDelete} reservedLines={reservedLines}/></FloatingCard>,document.body)}
  {bindOpen&&picker&&path&&createPortal(<BindPanel flowName={scenarios.find(item=>item.id===scenarioId)?.name??path.name} steps={flowElementSteps(graph!,pathId)} token={picker.token} deviceId={picker.deviceId} yaml={yaml??''} runLocked={runLocked||picker.disabled} runTone={(visitId,testId)=>runView?.stepStatus(visitId,testId)?.tone} onBind={bindSelectors} onBusy={picker.onBusy} onClose={()=>setBindOpen(false)}/>,document.body)}
- {openScriptId&&runScripts&&(()=>{const row=runScripts.rows.find(item=>item.id===openScriptId);if(!row)return null;const ordered=orderedSteps();const view={...scriptRowView(row,runScripts.rows,ordered,runScripts.trust,runScripts.results,runScripts.running,runScripts.passedRun,runScripts.executionOrder),trustUnknown:!!runScripts.trustLoadFailed};const afterLast=row.beforeStep.index>=ordered.length;return createPortal(<ScriptEditor row={row} view={view} sourceWorkspace={runScripts.sourceWorkspace} stepNumber={afterLast?ordered.length:row.beforeStep.index+1} afterLast={afterLast} hasMock={runScripts.hasMock} untrustedLeft={runScripts.trustBlockCount} running={runScripts.running} timedOut={runScripts.timedOut} onChange={patch=>{setScriptUndo(undefined);runScripts.onUpdate(row.id,patch);}} onTrust={()=>runScripts.onTrust(row.id)} onStop={runScripts.onStop} onRunAgain={runScripts.onRunAgain} onOpenLog={runScripts.onOpenLog} onClose={closeScript} onYieldInspector={yielded=>setInspectorYielded(current=>current===yielded?current:yielded)}/>,document.body);})()}
+ {openScriptId&&runScripts&&(()=>{const row=scriptById(openScriptId);if(!row)return null;const ordered=orderedSteps();const view={...scriptRowView(row,row.flow?[row]:runScripts.rows,ordered,runScripts.trust,runScripts.results,runScripts.running,runScripts.passedRun,runScripts.executionOrder),trustUnknown:!!runScripts.trustLoadFailed};const afterLast=!row.flow&&row.beforeStep.index>=ordered.length;return createPortal(<ScriptEditor row={row} view={view} sourceWorkspace={runScripts.sourceWorkspace} stepNumber={afterLast?ordered.length:row.beforeStep.index+1} afterLast={afterLast} hasMock={runScripts.hasMock} untrustedLeft={runScripts.trustBlockCount} running={runScripts.running} timedOut={runScripts.timedOut} onChange={patch=>{if(row.flow)return;setScriptUndo(undefined);runScripts.onUpdate(row.id,patch);}} onTrust={()=>runScripts.onTrust(row.id)} onStop={runScripts.onStop} onRunAgain={runScripts.onRunAgain} onOpenLog={runScripts.onOpenLog} onClose={closeScript} onYieldInspector={yielded=>setInspectorYielded(current=>current===yielded?current:yielded)}/>,document.body);})()}
  </>}
  </section>;
 }

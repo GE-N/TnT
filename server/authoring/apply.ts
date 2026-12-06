@@ -3,6 +3,7 @@ import {WorkspaceConflict} from '../workspace-store.js';
 import type {Workspace} from '../scenarios.js';
 import {readWorkspace} from './context.js';
 import {authoringError} from './errors.js';
+import {extractFlowScripts} from '../flow-scripts.js';
 import {contentHash, createJournal, journalExpiry, journalNow, persistable, receiptFrom, replacesExistingScenario, type JournalEntry} from './journal.js';
 import {createPreviewStore, type StoredPreview} from './preview.js';
 import {assertEnvelope, requireRevision, requireString, requireWorkspaceId} from './schema.js';
@@ -29,6 +30,8 @@ export async function registerImportedScripts(deps: AuthoringDeps, next: Workspa
     origins[row.id] = 'imported';
   }
   for (const id of intended) if (!created.some(row => row.id === id)) throw authoringError(409, 'TRUST_ORIGIN_REQUIRED', 'Refusing to publish because an authoring script was missing from the workspace.');
+  const previousFlow = new Set(extractFlowScripts(previous ?? {yaml: ''}).map(row => row.id));
+  for (const row of extractFlowScripts(next)) if (!previousFlow.has(row.id)) origins[row.id] = 'imported';
   await deps.register(next, previous, origins);
 }
 

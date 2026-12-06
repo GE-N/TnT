@@ -89,13 +89,21 @@ A public name such as `127.0.0.1.nip.io` is not a private hostname, but it resol
 
 The backend URL must be `http` or `https` without userinfo, query, or fragment, and it cannot be the mock’s own port. It is not limited to loopback. Passthrough routes are proxied there when a scenario runs. An imported workspace can therefore point the mock at a link-local or internal address. TLS files, callbacks, and response file paths are already rejected. The import review text already says to review the backend URL and port. Blocking non-loopback backends would break a test that targets a LAN or staging API. Left for an explicit decision.
 
-### Medium — imported flows can run inline JavaScript without the script-trust prompt — not fixed
+### Medium — imported flows can run inline JavaScript without the script-trust prompt — fixed
 
-**Location:** `server/scenarios.ts` (`rejectFileReferences`), `server/run-script-plan.ts`.
+**Location:** `server/flow-scripts.ts`, `server/script-trust-store.ts`, `server/scenarios.ts` (`start`), `src/run-script-ui.tsx` (existing trust prompt).
 
-`runScript` file references in authored YAML are rejected. `evalScript` (and `openLink`) are normal Maestro commands and run when the user runs the scenario, including after import. The mock admin token is attached only to TnT-generated `runScript` commands, not the flow-wide environment; tests cover that split. AI drafts are schema-checked. New authoring scripts are stored as `imported` and do not run until the existing trust action. Copilot sessions are created with no tools and a deny-all permission callback. Applying a draft does not grant trust.
+Imported YAML can execute JavaScript when the scenario runs. That content now uses the same trust record as Run script: origin `imported` until this Mac approves the current source hash, and a hash change drops the approval. A workspace the user authored here, or a copy of one, stays `local` and runs without a prompt. A script the user adds in the editor after import is `local`. Import, copy of an import, and a new script introduced by applying a draft are `imported`. The run is refused with `Script needs trust` before a device or Maestro is started. The existing trust panel shows the source and Trust this script; nothing new was added to Ask AI, Settings, or Results.
 
-Blocking `evalScript` would reject flows the app already saves and runs. Left as a product decision. The script syntax check (`new Function`) only parses; it is not a sandbox. A trailing line comment can make the generated wrapper fail to parse, which stops that script rather than widening it. Trusted script source already runs with the mock token in its own env. The wrapper was not changed.
+Commands covered:
+
+- `evalScript`, including nested `runFlow` / `repeat` / `retry` commands, reusable flow files, and `onFlowStart` / `onFlowComplete`.
+- `when.true` condition scripts, including a raw script that is not wrapped in `${}`.
+- `${...}` expressions in any command string (for example `inputText` or `openLink`) when the expression is not a plain variable read: `${NAME}`, `${output.field}`, or `${maestro.field}`.
+
+`runScript` file references are still rejected and never reach Maestro. `openLink` itself only opens a URL; JavaScript inside its `${}` value is covered by the expression rule. TnT-generated checkpoint scripts are not part of the authored YAML, so they are not prompted.
+
+A copy of an import made before this change, whose only scripts are in YAML and which has no imported Run script rows, is not distinguishable from a copy of a local workspace. New imports and new copies are tracked. Deleting the trust store still fails closed for an import (`sourceWorkspace.kind` is `import`). A copy loses that signal with the store; Run script rows on that copy still fail closed.
 
 ### Low — Maestro JUnit parse — not fixed
 

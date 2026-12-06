@@ -22,7 +22,7 @@ function step(globalIndex:number,value=fingerprint,visitIndex=0):OrderedStep{
 
 function row(id:string,index:number,value:string,extra:Partial<ScriptRecord>={}):ScriptRecord{
   const source=extra.source??'1+1';
-  return {id,scenarioId:extra.scenarioId??'main',origin:extra.origin??'local',label:extra.label??'Run script',source,hash:sha256(source),beforeStep:{index,fingerprint:value}};
+  return {id,scenarioId:extra.scenarioId??'main',origin:extra.origin??'local',label:extra.label??'Run script',source,hash:sha256(source),beforeStep:{index,fingerprint:value},...(extra.flow?{flow:true as const}:{})};
 }
 
 test('sha256 matches Node and the published vectors',()=>{
@@ -263,7 +263,7 @@ const graph:CanvasGraph={
   paths:[{id:'route',name:'Main',scenarioId:'main',screenId:'home',edgeIds:[],visits:[{id:'v1',operationIds:['ready']}]}],
 };
 
-async function mount(seed:ScriptRecord[]=[],granted:ScriptTrust[]=[]){
+async function mount(seed:ScriptRecord[]=[],granted:ScriptTrust[]=[],flow:ScriptRecord[]=[]){
   const dom=new JSDOM('<div id="root"></div>',{url:'http://localhost/'});
   const window=dom.window;
   const previous=new Map<string,PropertyDescriptor|undefined>();
@@ -289,7 +289,7 @@ async function mount(seed:ScriptRecord[]=[],granted:ScriptTrust[]=[]){
     const [trust,setTrust]=useState(granted);
     const [extra,setExtra]=useState(initial);
     replaceGraph=setGraph;updateExtra=patch=>setExtra(value=>({...value,...patch}));latest=rows;
-    const runScripts:RunScriptModel={scenarioId:'main',rows,trust,results:extra.results,executionOrder:extra.executionOrder,hasMock:extra.hasMock,revealBlocks:extra.revealBlocks,running:extra.running,passedRun:extra.passedRun,timedOut:extra.timedOut,scrubFailed:extra.scrubFailed,failedAtScript:extra.failedAtScript,trustBlockCount:untrustedCount(rows,trust),trustLoadFailed:extra.trustLoadFailed,sourceWorkspace:{kind:'copy',name:'Imported workspace'},onStop:()=>{},onRetryTrust:()=>{retries+=1;},onAdd:anchor=>{const id=newScriptId();const source='';setRows(value=>[...value,{id,scenarioId:'main',origin:'imported',beforeStep:anchor,label:'Run script',source,hash:sha256(source)}]);return id;},onUpdate:(rowId,patch)=>setRows(value=>value.map(item=>item.id===rowId?{...item,...patch,hash:sha256(patch.source??item.source)}:item)),onMove:(rowId,direction,stepCount,fingerprintAt)=>setRows(value=>moveScript(value,rowId,direction,stepCount,fingerprintAt)??value),onDelete:rowId=>setRows(value=>value.filter(item=>item.id!==rowId)),onReplace:next=>setRows(next.map(item=>({...item,scenarioId:'main',origin:'imported' as const,hash:sha256(item.source)}))),onTrust:async rowId=>{const item=rows.find(entry=>entry.id===rowId);if(!item)return;const saved=await approveScriptTrust({workspace:'workspace',rowId,hash:item.hash,token:'token'});setTrust(value=>[...value.filter(entry=>entry.rowId!==saved.rowId),saved]);}};
+    const runScripts:RunScriptModel={scenarioId:'main',rows,flowRows:flow,trust,results:extra.results,executionOrder:extra.executionOrder,hasMock:extra.hasMock,revealBlocks:extra.revealBlocks,running:extra.running,passedRun:extra.passedRun,timedOut:extra.timedOut,scrubFailed:extra.scrubFailed,failedAtScript:extra.failedAtScript,trustBlockCount:untrustedCount([...rows,...flow],trust),trustLoadFailed:extra.trustLoadFailed,sourceWorkspace:{kind:'copy',name:'Imported workspace'},onStop:()=>{},onRetryTrust:()=>{retries+=1;},onAdd:anchor=>{const id=newScriptId();const source='';setRows(value=>[...value,{id,scenarioId:'main',origin:'imported',beforeStep:anchor,label:'Run script',source,hash:sha256(source)}]);return id;},onUpdate:(rowId,patch)=>setRows(value=>value.map(item=>item.id===rowId?{...item,...patch,hash:sha256(patch.source??item.source)}:item)),onMove:(rowId,direction,stepCount,fingerprintAt)=>setRows(value=>moveScript(value,rowId,direction,stepCount,fingerprintAt)??value),onDelete:rowId=>setRows(value=>value.filter(item=>item.id!==rowId)),onReplace:next=>setRows(next.map(item=>({...item,scenarioId:'main',origin:'imported' as const,hash:sha256(item.source)}))),onTrust:async rowId=>{const item=[...rows,...flow].find(entry=>entry.id===rowId);if(!item)return;const saved=await approveScriptTrust({workspace:'workspace',rowId,hash:item.hash,token:'token'});setTrust(value=>[...value.filter(entry=>entry.rowId!==saved.rowId),saved]);}};
     return createElement('div',null,
       createElement(CanvasEditor,{graph:current,onChange:(next:CanvasGraph|undefined)=>{if(next)setGraph(next);},yaml:'appId: app\n---\n- assertVisible: Home\n',onYamlChange:()=>{},catalog:[],diagnostics:[],pathId:'route',onPathChange:()=>{},disabled:false,scenarioMode:true,scenarioId:'main',scenarios:[{id:'main',name:'Main',pathId:'route'}],initialView:{selectedScreenId:'home',selectedVisitId:'v1'},runScripts}),
       createElement(RedactedText,{text:'token [redacted] hidden'}),
@@ -384,6 +384,24 @@ test('imported scripts are trusted one at a time and a failure stops later steps
     assert.equal(page.document.querySelector('[data-testid="script-not-run"]')!.textContent,'○ Not run');
     assert.match(page.document.querySelector('[data-testid="failed-at-script"]')!.textContent!,/Failed at Run script/);
     assert.equal(blocksFor(page.rows(),[step(0)],[{rowId:'one',origin:'imported',trusted:true,hash:first.hash},{rowId:'two',origin:'imported',trusted:false,hash:second.hash}]).some(item=>item.kind==='untrusted'),true);
+  }finally{await page.close();}
+});
+
+test('an imported evalScript reuses the trust prompt',async()=>{
+  const source='${output.keep = true}';
+  const evalRow=row('flow:eval',0,'end',{label:'Eval script',source,origin:'imported',flow:true});
+  const page=await mount([],[ {rowId:evalRow.id,origin:'imported',trusted:false,hash:evalRow.hash}],[evalRow]);
+  try{
+    const editor=page.document.querySelector('.script-editor');
+    assert.ok(editor);
+    assert.equal(editor.querySelector('h3')!.textContent,'Eval script');
+    assert.equal(page.document.querySelector('[data-testid="script-source"]')!.textContent,source);
+    assert.equal(page.document.querySelector('[data-testid="trust-this-script"]')!.textContent,'Trust this script');
+    assert.match(editor.textContent!,/Scripts can read files and call the network/);
+    assert.match(editor.textContent!,/Copied from “Imported workspace”/);
+    assert.equal(page.document.querySelector('[data-script-id="flow:eval"] [data-testid="script-not-trusted"]')!.textContent,'⚠ Not trusted on this Mac');
+    assert.match(page.document.querySelector('[data-testid="run-blocked"]')!.textContent!,/1 imported script needs Trust/);
+    assert.equal(page.document.querySelector('[aria-label="Script actions Eval script"]'),null);
   }finally{await page.close();}
 });
 
