@@ -161,5 +161,5 @@ test('workspace manager creates independent named copies and preserves unapplied
   const opened=await service.workspace(recovered.id);await service.save({...opened,name:'Newer external content'});
   await render(deviceId);await openScenarioPanel(document,act);const runButton=[...document.querySelectorAll<HTMLButtonElement>('button')].find(button=>button.getAttribute('aria-label')?.startsWith('Run Scenario '));assert.ok(runButton);
   await click(runButton.getAttribute('aria-label')!);assert.match(document.body.textContent!,/Cannot run scenario/);assert.equal(title().includes('another tab'),false);assert.match(document.querySelector('.conflict-bar')!.textContent!,/another tab/);
- }finally{await act(async()=>root.unmount());dom.window.close();for(const[key,descriptor]of previous){if(descriptor)Object.defineProperty(globalThis,key,descriptor);else Reflect.deleteProperty(globalThis,key);}await rm(directory,{recursive:true,force:true});}
+ }finally{await act(async()=>root.unmount());dom.window.close();for(const[key,descriptor]of previous){if(descriptor)Object.defineProperty(globalThis,key,descriptor);else Reflect.deleteProperty(globalThis,key);}await Promise.all(pendingRequests.splice(0)).catch(()=>{});await rm(directory,{recursive:true,force:true,maxRetries:10,retryDelay:40});}
 });
