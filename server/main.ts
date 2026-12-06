@@ -65,6 +65,7 @@ const ai = createAi({
     readContext: (workspaceId, scenarioId) => knowledge.readContext(workspaceId, scenarioId),
   }),
   readDiagram: (workspaceId, scenarioId) => knowledge.readDiagram(workspaceId, scenarioId),
+  readScreenLabels: deviceId => runner.picker.screenLabels(deviceId),
   ...e2eAi,
 });
 await ai.ready;

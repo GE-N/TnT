@@ -770,7 +770,7 @@ export function Scenarios({ token, deviceId, bundleId, launchBusy, onRunning, re
   function openAiSettings(returnTo?:HTMLElement){aiReturn.current=returnTo??null;aiReturnPending.current=false;ai.closeVersions();openPanel('settings');setAiSettingsOpen(true);setAiFocus(value=>value+1);}
   function closeAiSettings(){aiReturnPending.current=true;closePanel('settings');setAiSettingsOpen(false);}
   openAiSettingsRef.current=openAiSettings;
-  const ai=useAiDraft({token,workspaceId,revision:savedRevision,running,canvas,scenarios:definitions,contentKey:currentKey,loadRevision,readView:()=>viewRef.current,save:()=>save(),loadWorkspace,selectScenario,rememberView,fetchWorkspace:id=>api('/api/workspaces/'+id),saveWorkspaceView:(id,view)=>api('/api/workspaces/'+id+'/view',view),onOpenSettings:openAiSettings});
+  const ai=useAiDraft({token,workspaceId,revision:savedRevision,running,canvas,scenarios:definitions,contentKey:currentKey,loadRevision,deviceId,readView:()=>viewRef.current,save:()=>save(),loadWorkspace,selectScenario,rememberView,fetchWorkspace:id=>api('/api/workspaces/'+id),saveWorkspaceView:(id,view)=>api('/api/workspaces/'+id+'/view',view),onOpenSettings:openAiSettings});
   const showFirstRun=!!health&&!health.dismissed&&health.workspaceCount===0&&!workspaceId;
   async function openSample(){
     const action:WorkspaceAction={kind:'sample'};

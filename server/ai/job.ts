@@ -7,6 +7,7 @@ import {decodeDiagramImage, diagramUserMessage, isMermaidFlow, nextDiagramTurn, 
 import {AiHttpError, CANT_READ_IMAGES, canAutoRetry, mapProviderFailure} from './errors.js';
 import {formatAiLog, type AiLogEvent} from './log.js';
 import {projectKnowledge} from './project-knowledge.js';
+import type {ScreenLabelContext} from '../authoring/screen-labels.js';
 import {assertUserPrompt, assembleCall, packPrompt, schemaAttachment, type PromptContext} from './prompt.js';
 import {assertAnswers, sanitizeQuestions, splitModelDraft, type ClarifyingAnswer, type ClarifyingQuestion} from './questions.js';
 import {MAX_REPAIR_ROUNDS, repairDecision, repairNote} from './repair.js';
@@ -142,7 +143,7 @@ function parseModelDraft(text: string): {ok: true; value: unknown} | {ok: false;
 function requestOf(input: unknown) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new AiHttpError(400, 'INVALID_ENVELOPE', 'Provide a generation request.');
   const body = input as Record<string, unknown>;
-  if (Object.keys(body).some(key => !['workspaceId', 'expectedRevision', 'expectedSettingsRevision', 'prompt', 'previousJobId', 'answers', 'image', 'authorPath'].includes(key))) throw new AiHttpError(400, 'INVALID_ENVELOPE', 'Unknown generation field.');
+  if (Object.keys(body).some(key => !['workspaceId', 'expectedRevision', 'expectedSettingsRevision', 'prompt', 'previousJobId', 'answers', 'image', 'authorPath', 'deviceId'].includes(key))) throw new AiHttpError(400, 'INVALID_ENVELOPE', 'Unknown generation field.');
   let expectedSettingsRevision: number | undefined;
   if (body.expectedSettingsRevision !== undefined) {
     if (!Number.isInteger(body.expectedSettingsRevision) || (body.expectedSettingsRevision as number) < 0) throw new AiHttpError(400, 'INVALID_ENVELOPE', 'Provide the settings revision.');
@@ -157,6 +158,11 @@ function requestOf(input: unknown) {
   if (answers?.length && !previousJobId) throw new AiHttpError(400, 'INVALID_ENVELOPE', 'Answer a question by refining the current generation.');
   const image = body.image === undefined ? undefined : decodeDiagramImage(body.image);
   if (image && previousJobId) throw new AiHttpError(400, 'INVALID_ENVELOPE', 'Attach the image to the first message.');
+  let deviceId: string | undefined;
+  if (body.deviceId !== undefined && body.deviceId !== '') {
+    if (typeof body.deviceId !== 'string' || !/^[0-9a-f-]{36}$/i.test(body.deviceId)) throw new AiHttpError(400, 'INVALID_ENVELOPE', 'Provide a simulator identifier.');
+    deviceId = body.deviceId;
+  }
   let authorPath: string | undefined;
   if (body.authorPath !== undefined) {
     if (typeof body.authorPath !== 'string' || !/^path-[1-9][0-9]{0,2}$/.test(body.authorPath)) throw new AiHttpError(400, 'INVALID_ENVELOPE', 'Name one saved path.');
@@ -172,6 +178,7 @@ function requestOf(input: unknown) {
     ...(answers?.length ? {answers} : {}),
     ...(image ? {image} : {}),
     ...(authorPath ? {authorPath} : {}),
+    ...(deviceId ? {deviceId} : {}),
   };
 }
 
@@ -239,6 +246,8 @@ export function createJobs(deps: {
   settingsRevision: () => Promise<number>;
   readCatalog?: (workspaceId: string) => Promise<ScenarioCatalog>;
   readDiagram?: (workspaceId: string, scenarioId: string) => Promise<StoredDiagram | null>;
+  /** Current simulator labels. A throw or a missing device means the prompt omits them. */
+  readScreenLabels?: (deviceId: string) => Promise<ScreenLabelContext>;
   skills?: {router: Skill; knowledgeUpdate: Skill; diagram: Skill; flow: Skill};
 }) {
   const skills = deps.skills ?? loadBundledSkills();
@@ -385,7 +394,7 @@ export function createJobs(deps: {
     fail(job, 'INVALID_AI_OUTPUT', 'The model did not return a flow draft.', false);
   }
 
-  async function execute(job: StoredJob, resolved: ResolvedModel, prompt: string, draft: unknown, answers: ClarifyingAnswer[] | undefined, parent: AbortSignal, budget: ReturnType<typeof submissionBudget>, deadlineAt: number) {
+  async function execute(job: StoredJob, resolved: ResolvedModel, prompt: string, draft: unknown, answers: ClarifyingAnswer[] | undefined, parent: AbortSignal, budget: ReturnType<typeof submissionBudget>, deadlineAt: number, deviceId?: string) {
     job.skill = skills.flow.id;
     job.skillHash = skills.flow.hash;
     job.phase = 'context';
@@ -397,6 +406,12 @@ export function createJobs(deps: {
     if (!appId) { fail(job, 'APP_ID_MISMATCH', 'This workspace has no app id to author against.', false); return; }
     const contextId = record(context)?.contextId;
     if (typeof contextId !== 'string' || !contextId) { fail(job, 'AUTHORING_INVALID', 'The workspace could not be prepared for generation.', false); return; }
+    let screenLabels: ScreenLabelContext | undefined;
+    if (deviceId && deps.readScreenLabels) {
+      try { screenLabels = await deps.readScreenLabels(deviceId); }
+      catch { screenLabels = undefined; }
+      if (job.state !== 'running') return;
+    }
     const carriesSchema = resolved.provider.sendsJsonSchema === true;
     // response_format carries the schema, or the instructions do. Reserve whichever copy is not already in the prompt text.
     const schemaReserve = carriesSchema ? Buffer.byteLength(schemaAttachment(skills.flow.schema)) : 0;
@@ -404,6 +419,7 @@ export function createJobs(deps: {
       prompt, appId, context: factsFrom(context), knowledge: projectKnowledge(workspace), ...(draft !== undefined ? {draft} : {}),
       ...(answers?.length ? {answers} : {}),
       ...(carriesSchema ? {} : {schema: skills.flow.schema}),
+      ...(screenLabels ? {screenLabels} : {}),
       extraBytes: schemaReserve,
     });
     if (packed.contextTrimmed) job.contextTrimmed = true;
@@ -644,7 +660,7 @@ export function createJobs(deps: {
     release(job);
   }
 
-  async function handleDiagram(job: StoredJob, resolved: ResolvedModel, request: {prompt: string; answers?: ClarifyingAnswer[]; image?: DiagramImage; authorPath?: string}, previous: StoredJob | undefined, catalog: ScenarioCatalog | undefined, parent: AbortSignal, budget: ReturnType<typeof submissionBudget>, deadlineAt: number, beginPipeline: () => boolean) {
+  async function handleDiagram(job: StoredJob, resolved: ResolvedModel, request: {prompt: string; answers?: ClarifyingAnswer[]; image?: DiagramImage; authorPath?: string; deviceId?: string}, previous: StoredJob | undefined, catalog: ScenarioCatalog | undefined, parent: AbortSignal, budget: ReturnType<typeof submissionBudget>, deadlineAt: number, beginPipeline: () => boolean) {
     const scenarioId = catalog?.current?.id;
     let saved: StoredDiagram | null = null;
     if (scenarioId && deps.readDiagram) {
@@ -716,7 +732,7 @@ export function createJobs(deps: {
       job.skillHash = skills.router.hash;
       delete job.diagramDraft;
       if (!beginPipeline()) return true;
-      await execute(job, resolved, pathPrompt(turn.path), undefined, undefined, parent, budget, deadlineAt);
+      await execute(job, resolved, pathPrompt(turn.path), undefined, undefined, parent, budget, deadlineAt, request.deviceId);
       return true;
     }
     if (otherPending(job.workspaceId, 'diagram', job.id)) {
@@ -735,7 +751,7 @@ export function createJobs(deps: {
     return true;
   }
 
-  async function run(job: StoredJob, resolved: ResolvedModel, request: {prompt: string; answers?: ClarifyingAnswer[]; image?: DiagramImage; authorPath?: string}, draft: unknown, previous?: StoredJob) {
+  async function run(job: StoredJob, resolved: ResolvedModel, request: {prompt: string; answers?: ClarifyingAnswer[]; image?: DiagramImage; authorPath?: string; deviceId?: string}, draft: unknown, previous?: StoredJob) {
     const controller = new AbortController();
     runtimes.set(job.id, controller);
     const started = scheduler.now();
@@ -803,7 +819,7 @@ export function createJobs(deps: {
           job.skill = skills.router.id;
           job.skillHash = skills.router.hash;
           if (previous.scenarioId ?? catalog?.current?.id) job.scenarioId = previous.scenarioId ?? catalog?.current?.id;
-          await execute(job, resolved, plan.prompt, undefined, undefined, controller.signal, budget, deadlineAt);
+          await execute(job, resolved, plan.prompt, undefined, undefined, controller.signal, budget, deadlineAt, request.deviceId);
           return;
         }
         if (plan.kind === 'knowledge' && catalog) {
@@ -857,13 +873,13 @@ export function createJobs(deps: {
         job.skillHash = skills.router.hash;
         if (routed.intent === 'mixed') job.remainder = request.prompt;
         if (!beginPipeline()) return;
-        await execute(job, resolved, request.prompt, undefined, request.answers, controller.signal, budget, deadlineAt);
+        await execute(job, resolved, request.prompt, undefined, request.answers, controller.signal, budget, deadlineAt, request.deviceId);
         const finished = job.state as StoredJob['state'];
         if (job.intent === 'mixed' && finished !== 'pending' && finished !== 'needsInfo') delete job.remainder;
         return;
       }
       if (!beginPipeline()) return;
-      await execute(job, resolved, request.prompt, draft, request.answers, controller.signal, budget, deadlineAt);
+      await execute(job, resolved, request.prompt, draft, request.answers, controller.signal, budget, deadlineAt, request.deviceId);
     } catch (error) {
       if (job.state === 'running') {
         if (error instanceof AuthoringHttpError) {

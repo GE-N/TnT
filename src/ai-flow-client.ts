@@ -49,6 +49,8 @@ export type GenerationRequest = {
   image?: {mimeType: 'image/png' | 'image/jpeg'; data: string};
   /** Saved path id when the user named one branch to author. */
   authorPath?: string;
+  /** Connected simulator. The server reads its labels; a missing screen is ignored. */
+  deviceId?: string;
 };
 export type ContextRequest = {workspaceId: string; expectedRevision: number; screenIds?: string[]};
 export type AuthoringContext = {contextId: string; workspaceId: string; revision: number; expiresAt: string};

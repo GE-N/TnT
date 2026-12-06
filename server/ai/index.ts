@@ -8,6 +8,7 @@ import type {AiModelInfo, ProviderId} from './probe.js';
 import type {CopilotRuntime} from './providers/copilot-runtime.js';
 import type {FlowModelProvider} from './providers/types.js';
 import {createJobStore, type GenerationView} from './store.js';
+import type {ScreenLabelContext} from '../authoring/screen-labels.js';
 import type {Preview} from '../authoring/types.js';
 
 export type {GenerationView};
@@ -42,6 +43,7 @@ export function createAi(deps: {
   copilotRuntime?: CopilotRuntime;
   readCatalog?: (workspaceId: string) => Promise<ScenarioCatalog>;
   readDiagram?: (workspaceId: string, scenarioId: string) => Promise<StoredDiagram | null>;
+  readScreenLabels?: (deviceId: string) => Promise<ScreenLabelContext>;
 }): AiService {
   const now = deps.now ?? (() => new Date());
   const log = deps.log ?? ((line: string) => { console.info(line); });
@@ -54,6 +56,7 @@ export function createAi(deps: {
     settingsRevision: () => config.settingsRevision(),
     readCatalog: deps.readCatalog,
     readDiagram: deps.readDiagram,
+    readScreenLabels: deps.readScreenLabels,
     skills: loadBundledSkills(),
     resolveProvider: () => deps.provider
       ? Promise.resolve({provider: deps.provider, model: deps.provider.id, providerId: deps.provider.id})

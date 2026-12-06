@@ -3,6 +3,7 @@ import { mkdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Device, Execute } from './runner.js';
 import { parseDocument, parseAllDocuments, stringify, isSeq } from 'yaml';
+import { screenLabelsFromHierarchy } from './authoring/screen-labels.js';
 import { classifyTargets, readResolveTargets } from './authoring/resolve-targets.js';
 
 export class InspectionCleanupError extends Error {}
@@ -141,6 +142,21 @@ export function createPicker(options: { artifactDirectory: string; execute: Exec
       const { capture } = stored(input.captureId);
       const x = input.x * capture.width, y = input.y * capture.height;
       return structuredClone(capture.candidates.filter(({ bounds: b }) => x >= b.x && y >= b.y && x <= b.x + b.width && y <= b.y + b.height).sort((a, b) => a.bounds.width * a.bounds.height - b.bounds.width * b.bounds.height));
+    },
+    async screenLabels(deviceId: string) {
+      if (!options.inspector) throw new Error('Maestro inspection is unavailable. Install the verified integration.');
+      const release = await options.acquireDevice(deviceId);
+      let cleanupVerified = true;
+      try {
+        const device = (await options.devices()).find(device => device.id === deviceId);
+        if (!device) throw new Error('Selected device is no longer ready. Refresh devices.');
+        const raw = await options.inspector.hierarchy(deviceId);
+        let tree: unknown;
+        try { tree = JSON.parse(raw); }
+        catch { throw new Error('Hierarchy could not be read.'); }
+        return screenLabelsFromHierarchy(tree);
+      } catch (error) { cleanupVerified = !(error instanceof InspectionCleanupError); throw error; }
+      finally { if (cleanupVerified) await release(); }
     },
     resolve(input: { captureId?: unknown; targets?: unknown }) {
       if (!input || typeof input.captureId !== 'string' || !input.captureId) throw new Error('Choose a capture from the current screen.');

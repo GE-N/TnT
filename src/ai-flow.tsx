@@ -311,7 +311,7 @@ function writeDisclosure(id: string) {
   try { sessionStorage.setItem(DISCLOSURE_KEY, JSON.stringify([...next])); } catch { /* The in-memory set still skips it for this page. */ }
 }
 
-export function useAiDraft(input: Callbacks & {token: string; workspaceId: string; revision: number; running: boolean; canvas: CanvasGraph | undefined; scenarios: {id: string; authoring?: string; pathId?: string}[]; contentKey: string; loadRevision: number; onOpenSettings?: (returnTo?: HTMLElement) => void}) {
+export function useAiDraft(input: Callbacks & {token: string; workspaceId: string; revision: number; running: boolean; canvas: CanvasGraph | undefined; scenarios: {id: string; authoring?: string; pathId?: string}[]; contentKey: string; loadRevision: number; deviceId?: string; onOpenSettings?: (returnTo?: HTMLElement) => void}) {
   const client = useMemo(() => createAiFlowClient(input.token), [input.token]);
   const knowledge = useMemo(() => knowledgeClient(input.token), [input.token]);
   const callbacks = useRef<Callbacks>(input);
@@ -775,6 +775,7 @@ export function useAiDraft(input: Callbacks & {token: string; workspaceId: strin
       const baseRevision = saved.metadata?.revision ?? 0;
       if (refining) ownSaveRevision.current = baseRevision;
       try {
+        const deviceId = /^[0-9a-f-]{36}$/i.test(input.deviceId ?? '') ? input.deviceId : undefined;
         const started = await client.startGeneration({
           workspaceId: saved.id,
           expectedRevision: baseRevision,
@@ -784,6 +785,7 @@ export function useAiDraft(input: Callbacks & {token: string; workspaceId: strin
           ...(answers?.length ? {answers} : {}),
           ...(attached ? {image: {mimeType: attached.mimeType, data: attached.data}} : {}),
           ...(authorPath ? {authorPath} : {}),
+          ...(deviceId ? {deviceId} : {}),
         });
         pendingAnswers.current = undefined;
         pendingAuthorPath.current = undefined;
