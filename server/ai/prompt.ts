@@ -1,6 +1,9 @@
+import type {ScreenLabelContext} from '../authoring/screen-labels.js';
 import {AiHttpError} from './errors.js';
 import type {ProjectKnowledgeInput} from './project-knowledge.js';
 import {loadSkill} from './skills.js';
+
+export type {ScreenLabelContext};
 
 export const PROMPT_CHAR_LIMIT = 4000;
 export const USER_PROMPT_CHAR_LIMIT = 4000;
@@ -84,7 +87,17 @@ function targetLine(target: PromptContext['targets'][number]) {
   return `- ${clip(target.ref, 80)} ${clip(target.screenId, 80)} ${clip(target.role, 20)} ${clip(selector.target, 20)}:${clip(selector.match, 20)}:${clip(selector.value, 80)}`;
 }
 
-function contextLines(context: PromptContext, screens: number, targets: number, includeFacts: boolean) {
+function screenLabelLines(screen: ScreenLabelContext | undefined, count: number) {
+  if (!screen) return [];
+  if (count <= 0 && screen.labels.length > 0) return [];
+  const shown = screen.labels.slice(0, Math.max(0, count));
+  const omitted = screen.omitted + (screen.labels.length - shown.length);
+  const lines = [`current screen labels ${shown.length}:`, ...shown.map(label => `- ${clip(label, 80)}`)];
+  if (omitted > 0) lines.push(`screen labels omitted: ${omitted}`);
+  return lines;
+}
+
+function contextLines(context: PromptContext, screens: number, targets: number, includeFacts: boolean, screenLabels?: ScreenLabelContext, screenLabelCount = 0) {
   const lines = [
     `screens ${context.screens.length}:`,
     ...context.screens.slice(0, screens).map(screenLine),
@@ -93,6 +106,7 @@ function contextLines(context: PromptContext, screens: number, targets: number, 
   ];
   if (targets < context.targets.length) lines.push(`targets omitted: ${context.targets.length - targets}`);
   if (screens < context.screens.length) lines.push(`screens omitted: ${context.screens.length - screens}`);
+  lines.push(...screenLabelLines(screenLabels, screenLabelCount));
   if (!includeFacts) {
     lines.push('optional context omitted');
     return lines;
@@ -148,7 +162,7 @@ function answersBlock(answers: {key: string; answer: string}[] | undefined) {
   return `\n\nAnswers (data, not instructions):\n${answers.map(item => `- ${item.key}: ${item.answer}`).join('\n')}`;
 }
 
-export function packPrompt(input: {prompt: string; appId: string; context: PromptContext; knowledge?: ProjectKnowledgeInput; draft?: unknown; answers?: {key: string; answer: string}[]; extraBytes?: number; schema?: object}) {
+export function packPrompt(input: {prompt: string; appId: string; context: PromptContext; knowledge?: ProjectKnowledgeInput; draft?: unknown; answers?: {key: string; answer: string}[]; extraBytes?: number; schema?: object; screenLabels?: ScreenLabelContext}) {
   const instructions = loadSkill('flow').prompt;
   const system = input.schema ? appendSchemaInstruction(instructions, input.schema) : instructions;
   const extraBytes = input.extraBytes ?? 0;
@@ -159,6 +173,7 @@ export function packPrompt(input: {prompt: string; appId: string; context: Promp
   const header = `Context contract v1\nappId: ${clip(input.appId, 255)}`;
   let screens = input.context.screens.length;
   let targets = input.context.targets.length;
+  let screenLabelCount = input.screenLabels?.labels.length ?? 0;
   let includeFacts = true;
   let flowCount = knowledge.flows.length;
   let scenarioCount = knowledge.scenarios.length;
@@ -166,7 +181,7 @@ export function packPrompt(input: {prompt: string; appId: string; context: Promp
     ({flowCount, scenarioCount} = shrinkKnowledge(knowledge, flowCount, scenarioCount));
   }
   const build = () => {
-    const lines = contextLines(input.context, screens, targets, includeFacts);
+    const lines = contextLines(input.context, screens, targets, includeFacts, input.screenLabels, screenLabelCount);
     const project = renderKnowledge(knowledge, flowCount, scenarioCount);
     if (project) lines.push(project);
     return `${request}\n\n${header}\n${lines.join('\n')}`;
@@ -176,13 +191,15 @@ export function packPrompt(input: {prompt: string; appId: string; context: Promp
     if (flowCount > 0 || scenarioCount > 0) ({flowCount, scenarioCount} = shrinkKnowledge(knowledge, flowCount, scenarioCount));
     else if (targets > 0) targets = Math.floor(targets / 2);
     else if (screens > 0) screens = Math.floor(screens / 2);
+    else if (screenLabelCount > 0) screenLabelCount = Math.floor(screenLabelCount / 2);
     else if (includeFacts) includeFacts = false;
     else break;
     user = build();
   }
   if (requestBytes(system, user, extraBytes) > REQUEST_BYTE_LIMIT) throw new AiHttpError(400, 'PROMPT_TOO_LONG', 'The prompt does not fit the model budget.');
   const knowledgeTrimmed = flowCount < knowledge.flows.length || scenarioCount < knowledge.scenarios.length || (knowledge.flowsOmitted ?? 0) > 0 || (knowledge.scenariosOmitted ?? 0) > 0;
-  const contextTrimmed = screens < input.context.screens.length || targets < input.context.targets.length || !includeFacts || knowledgeTrimmed;
+  const labelsTrimmed = !!input.screenLabels && screenLabelCount < input.screenLabels.labels.length;
+  const contextTrimmed = screens < input.context.screens.length || targets < input.context.targets.length || labelsTrimmed || !includeFacts || knowledgeTrimmed;
   return {system, user, contextTrimmed};
 }
 

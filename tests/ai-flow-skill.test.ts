@@ -11,7 +11,7 @@ import type {FlowModelProvider} from '../server/ai/providers/types.js';
 import {loadBundledSkills, loadSkill} from '../server/ai/skills.js';
 import {authoringFixture, exampleDraft, proofYaml} from './authoring-helpers.js';
 
-const FLOW_HASH = 'a7a6b28f56e6f629c9173fe8fb311d33b779653b31818fe4abd3f1f2a4c3b656';
+const FLOW_HASH = '147b55fdf721c44306c798432508bd62cbbe7846054fdcec7dc786e142f9ca36';
 
 type CheckSpec = {value: string};
 type ScreenSpec = {screenId: string; title: string; checks?: CheckSpec[]; checkCount?: number; checkValue?: string};

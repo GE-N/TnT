@@ -1,0 +1,6 @@
+current screen labels 4:
+- Orders
+- Email
+- Home
+- Details
+screen labels omitted: 4
