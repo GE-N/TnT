@@ -7,6 +7,7 @@ import {EVIDENCE_SCRUB_FAILED,type ScriptRunResults} from './run-script-contract
 import type {EvidenceScrubber} from './run-script-evidence.js';
 import {homedir} from 'node:os';
 import {createScriptTrustStore,workspaceScripts} from './script-trust-store.js';
+import {extractFlowScripts} from './flow-scripts.js';
 import {buildRunPlan,scriptExecutionYaml,canvasScriptAnchors,draftAnchorBlocks} from './run-script-plan.js';
 import {ScriptBlocked} from './script-validation.js';
 import {assertReservedInputs,assertAuthoredVariables,assertAutomationVariables} from './script-validation.js';
@@ -90,7 +91,7 @@ export function createScenarios(options: { root: string; runner: ReturnType<type
   }
   const workspaceStore=createWorkspaceStore(options.root,input=>authoredWorkspace(input,[]),{faults:options.faults,now:options.now,beforePublish:(next,previous)=>trustStore.register(next,previous),onScenarioClosed:closeScriptUndo});
   const service = {
-    async scriptTrust(id:string){const workspace=await workspaceStore.read(id);return {scripts:await trustStore.list(workspace),...sourceContext(workspace)};},
+    async scriptTrust(id:string){const workspace=await workspaceStore.read(id);const flow=(await trustStore.flowList(workspace)).map(({rowId,origin,trusted,hash,source,label,command,file})=>({rowId,origin,trusted,hash,source,label,command,file}));return {scripts:await trustStore.list(workspace),...(flow.length?{flowScripts:flow}:{}),...sourceContext(workspace)};},
     async trustScript(input:{workspace:string;rowId:string;hash:string}){
       if(!input||Object.keys(input).some(key=>!['workspace','rowId','hash'].includes(key))||typeof input.rowId!=='string'||typeof input.hash!=='string')throw new Error('Trust exactly one script by workspace, rowId and current source hash.');
       return workspaceStore.withWorkspace(input.workspace,async workspace=>({trust:await trustStore.approve(workspace,input.rowId,input.hash),...sourceContext(workspace)}));
@@ -185,6 +186,8 @@ export function createScenarios(options: { root: string; runner: ReturnType<type
       if(sourceId)try{source=await workspaceStore.read(sourceId);}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
       const sourceTrust=source?await trustStore.list(source):[];
       const origins=Object.fromEntries(workspaceScripts(content).map(row=>{const trust=sourceTrust.find(item=>item.rowId===row.id);const original=source&&workspaceScripts(source).find(item=>item.id===row.id);return [row.id,trust?.origin==='local'&&original?.source===row.source?'local' as const:'imported' as const];}));
+      const sourceFlow=source?await trustStore.flowList(source):[];
+      for(const row of extractFlowScripts(content)){const trust=sourceFlow.find(item=>item.rowId===row.id);origins[row.id]=trust?.origin==='local'&&trust.source===row.source?'local':'imported';}
       const claimed=source?readableClaimName(source.name):'';
       return workspaceStore.importCopy(content,next=>trustStore.register(next,undefined,origins),claimed?{kind:'copy',name:claimed}:undefined);
     },
@@ -213,7 +216,7 @@ export function createScenarios(options: { root: string; runner: ReturnType<type
     },
     async importWorkspace(input:{package:unknown;name:string;filename?:string}){
       const reviewed=await service.reviewWorkspacePackage(input);
-      return workspaceStore.importCopy(authoredWorkspace({...reviewed.package.workspace,name:input.name,id:undefined},[]),next=>trustStore.register(next,undefined,Object.fromEntries(workspaceScripts(next).map(row=>[row.id,'imported' as const]))),{kind:'import',name:reviewed.package.workspace.name,filename:input.filename??null});
+      return workspaceStore.importCopy(authoredWorkspace({...reviewed.package.workspace,name:input.name,id:undefined},[]),next=>trustStore.register(next,undefined,Object.fromEntries([...workspaceScripts(next),...extractFlowScripts(next)].map(row=>[row.id,'imported' as const]))),{kind:'import',name:reviewed.package.workspace.name,filename:input.filename??null});
     },
     async start(input: RunInput): Promise<Run> {
       if (batches.busy) throw new Error('A scenario batch is in progress. Wait for cleanup.');
@@ -269,7 +272,8 @@ export function createScenarios(options: { root: string; runner: ReturnType<type
       // PR B anchors count canvas operations, excluding synthetic/unassociated commands such as launchApp.
       const anchorSteps=selection?.scenario.authoring==='canvas'?canvasScriptAnchors(canvas?.execution):undefined;
       const scriptPlan=buildRunPlan({yaml:workspace.yaml,flows:workspace.flows,scripts:selection?.scenario.scripts,trust:scriptTrust,anchorSteps,automation:derived,mockAvailable:!!workspace.mock});
-      if(scriptPlan.blocked.length)throw new ScriptBlocked(scriptPlan.blocked);
+      const flowBlocked=(await trustStore.flowList(authored)).filter(item=>!item.trusted).map(item=>({kind:'untrusted' as const,rowId:item.rowId,message:'Script needs trust' as const}));
+      if(scriptPlan.blocked.length||flowBlocked.length)throw new ScriptBlocked([...scriptPlan.blocked,...flowBlocked]);
       if(scriptPlan.scriptFiles.length)validateFlowInputs(scriptPlan.executionYaml,workspace.flows??{},selection?.inputs??runtimeInputs,[],true);
       const hasScripts=scriptPlan.scriptFiles.length>0;
       // Keep protected evidence mappers on projected commands, but publish only authored operations.

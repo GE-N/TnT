@@ -3,6 +3,7 @@ import {mkdir,readFile,open,rename,rm} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import type {Workspace} from './scenarios.js';
 import type {ScriptOrigin,ScriptRow,ScriptTrust} from './run-script-contract.js';
+import {extractFlowScripts,type FlowScript} from './flow-scripts.js';
 
 export class ScriptTrustConflict extends Error { constructor(){super('Script source changed. Review the current source before trusting it.');} }
 /** Inactive imported row ids kept per workspace after scenario switches. Older ones are dropped first. */
@@ -34,6 +35,17 @@ export function createScriptTrustStore(directory:string,faults?:{beforeList?:()=
   }finally{await handle?.close();await rm(temporary,{force:true});}
  }
  function decisions(state:State,workspace:Pick<Workspace,'id'|'scenarios'>):ScriptTrust[]{return workspaceScripts(workspace).map(row=>{const entries=state.workspaces[workspace.id];const entry=entries&&Object.hasOwn(entries,row.id)?entries[row.id]:undefined;const hash=scriptHash(row.source);return {rowId:row.id,origin:entry?.origin??'imported',trusted:entry?.origin==='local'||entry?.approved===hash,hash};});}
+ function missingFlowOrigin(state:State,workspace:Pick<Workspace,'id'|'metadata'>):ScriptOrigin{
+  if(workspace.metadata?.sourceWorkspace?.kind==='import')return 'imported';
+  if(state.importedOverflow?.includes(workspace.id))return 'imported';
+  const entries=state.workspaces[workspace.id];
+  // A copy of an import keeps imported run-script rows. Flow scripts with no entry follow that.
+  if(entries&&Object.entries(entries).some(([id,entry])=>!id.startsWith('flow:')&&entry.origin==='imported'))return 'imported';
+  return 'local';
+ }
+ function flowDecisions(state:State,workspace:Pick<Workspace,'id'|'metadata'|'yaml'|'flows'>):(FlowScript&ScriptTrust)[]{
+  return extractFlowScripts(workspace).map(row=>{const entries=state.workspaces[workspace.id];const entry=entries&&Object.hasOwn(entries,row.id)?entries[row.id]:undefined;const hash=scriptHash(row.source);const origin=entry?.origin??missingFlowOrigin(state,workspace);return {...row,rowId:row.id,origin,trusted:origin==='local'||entry?.approved===hash,hash};});
+ }
  function trimImportedTombstones(state:State,workspaceId:string,active:Set<string>){
   const entries=state.workspaces[workspaceId];if(!entries)return false;
   const tombstones=Object.keys(entries).filter(id=>entries[id].origin==='imported'&&!active.has(id));
@@ -47,8 +59,10 @@ export function createScriptTrustStore(directory:string,faults?:{beforeList?:()=
  }
  return {
   list:(workspace:Pick<Workspace,'id'|'scenarios'>)=>serialize(async()=>{await faults?.beforeList?.();return workspaceScripts(workspace).length?decisions(await read(),workspace):[];}),
+  flowList:(workspace:Pick<Workspace,'id'|'metadata'|'yaml'|'flows'>)=>serialize(async()=>{const rows=extractFlowScripts(workspace);if(!rows.length)return [];await faults?.beforeList?.();return flowDecisions(await read(),workspace);}),
   register:(workspace:Workspace,previous?:Workspace,origins?:Record<string,ScriptOrigin>)=>serialize(async()=>{
-   const rows=workspaceScripts(workspace);if(!rows.length&&!workspaceScripts(previous??{}).length)return;
+   const rows=workspaceScripts(workspace);const flowRows=extractFlowScripts(workspace);const oldFlow=extractFlowScripts(previous??{yaml:''});
+   if(!rows.length&&!workspaceScripts(previous??{}).length&&!flowRows.length&&!oldFlow.length)return;
    const state=await read();const entries=state.workspaces[workspace.id]??={};const oldRows=workspaceScripts(previous??{});const oldIds=new Set(oldRows.map(row=>row.id));const nextIds=new Set(rows.map(row=>row.id));const overflow=state.importedOverflow?.includes(workspace.id)??false;
    // Only imports removed in this transaction can carry origin to a replacement ID.
    // Older tombstones and matching text elsewhere must not classify an editor-created row.
@@ -61,12 +75,25 @@ export function createScriptTrustStore(directory:string,faults?:{beforeList?:()=
     if(!Object.hasOwn(entries,row.id))entries[row.id]={origin:origins&&Object.hasOwn(origins,row.id)?origins[row.id]:oldIds.has(row.id)||removedImportedHashes.has(scriptHash(row.source))||overflow?'imported':'local'};
     entries[row.id].scenarioId=scenario.id;
    }
-   trimImportedTombstones(state,workspace.id,nextIds);
+   const oldFlowIds=new Set(oldFlow.map(row=>row.id));const nextFlowIds=new Set(flowRows.map(row=>row.id));
+   const removedFlowHashes=new Set(oldFlow.filter(row=>!nextFlowIds.has(row.id)&&(!Object.hasOwn(entries,row.id)||entries[row.id].origin==='imported')).map(row=>scriptHash(row.source)));
+   const importedFile=workspace.metadata?.sourceWorkspace?.kind==='import';
+   for(const row of flowRows){
+    // Same rules as run-script rows, except a script that was already in a locally authored file
+    // stays local the first time it is tracked. Import and copy pass an explicit origin.
+    if(!Object.hasOwn(entries,row.id)){
+     const explicit=origins&&Object.hasOwn(origins,row.id)?origins[row.id]:undefined;
+     const origin:ScriptOrigin=explicit??(removedFlowHashes.has(scriptHash(row.source))||overflow?'imported':importedFile&&oldFlowIds.has(row.id)?'imported':'local');
+     entries[row.id]={origin};
+    }
+   }
+   for(const id of Object.keys(entries))if(id.startsWith('flow:')&&!nextFlowIds.has(id)&&entries[id].origin==='local')delete entries[id];
+   trimImportedTombstones(state,workspace.id,new Set([...nextIds,...nextFlowIds]));
    await write(state);
   }),
   closeScenario:(workspace:Workspace,scenarioId:string)=>serialize(async()=>{
    const state=await read();const entries=state.workspaces[workspace.id];if(!entries)return;
-   const active=new Set(workspaceScripts(workspace).map(row=>row.id));let changed=false;
+   const active=new Set([...workspaceScripts(workspace).map(row=>row.id),...extractFlowScripts(workspace).map(row=>row.id)]);let changed=false;
    // Local Undo ends with the scenario. Imported ids stay, so a returning draft fails closed.
    for(const [id,entry] of Object.entries(entries))if(entry.scenarioId===scenarioId&&!active.has(id)&&entry.origin!=='imported'){delete entries[id];changed=true;}
    if(trimImportedTombstones(state,workspace.id,active))changed=true;
@@ -81,11 +108,12 @@ export function createScriptTrustStore(directory:string,faults?:{beforeList?:()=
    if(changed)await write(state);
   }),
   approve:(workspace:Workspace,rowId:string,hash:string)=>serialize(async()=>{
-   const row=workspaceScripts(workspace).find(row=>row.id===rowId);
+   const row=workspaceScripts(workspace).find(row=>row.id===rowId)??extractFlowScripts(workspace).find(row=>row.id===rowId);
    if(!row)throw new Error('Unknown script row.');
    if(hash!==scriptHash(row.source))throw new ScriptTrustConflict();
    const state=await read();const entries=state.workspaces[workspace.id]??={};if(!Object.hasOwn(entries,rowId))entries[rowId]={origin:'imported'};entries[rowId].approved=hash;await write(state);
-   return decisions(state,workspace).find(item=>item.rowId===rowId)!;
+   if(!rowId.startsWith('flow:'))return decisions(state,workspace).find(item=>item.rowId===rowId)!;
+   const entry=entries[rowId];return {rowId,origin:entry.origin,trusted:entry.origin==='local'||entry.approved===hash,hash};
   }),
  };
 }

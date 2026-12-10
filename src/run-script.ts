@@ -109,7 +109,7 @@ export function scriptFirstLine(source:string){
   return line.length>28?line.slice(0,22).trimEnd()+' ...':line;
 }
 
-export type ScriptRecord=ScriptRow&{scenarioId:string;origin:ScriptOrigin;hash:string};
+export type ScriptRecord=ScriptRow&{scenarioId:string;origin:ScriptOrigin;hash:string;flow?:boolean};
 
 /** Trusted only when the server returned a matching hash. A missing answer is untrusted, and not an import. */
 export function trustFor(row:Pick<ScriptRecord,'id'|'hash'>,approvals:ScriptTrust[]):ScriptTrust{
@@ -183,6 +183,7 @@ export function blockDisplayMessage(reason:ScriptBlockReason){
 
 /** Before-launch block for one row. A draft anchor wins, then empty, then a stale anchor, then syntax, then trust. */
 export function scriptBlock(row:ScriptRecord,steps:OrderedStep[],approvals:ScriptTrust[]):ScriptBlockReason|undefined{
+  if(row.flow)return importedNeedsTrust(row,approvals)?{kind:'untrusted',rowId:row.id,message:'Script needs trust'}:undefined;
   if(anchorTargetsDraft(row.beforeStep,steps))return {kind:'draft-anchor',rowId:row.id,message:DRAFT_STEP_TEXT};
   if(!row.source.trim())return {kind:'empty',rowId:row.id,message:'Script is empty · add code or delete the row'};
   if(!anchorMatches(row.beforeStep,steps))return {kind:'stale-anchor',rowId:row.id,message:'Step changed · relink before running'};

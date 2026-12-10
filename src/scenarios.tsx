@@ -29,8 +29,8 @@ import type {CanvasGraph,CanvasDiagnostic,CatalogEntry} from '../server/canvas.j
 import { MockSetup } from './mock-setup.js';
 import type { MockPlan } from '../server/mockoon.js';
 import { parseAllDocuments } from 'yaml';
-import {approveScriptTrust,pullScriptTrust,readSourceWorkspace} from './run-script-client.js';
-import {batchWithScriptBlocks,blockDisplayMessage,blocksFor,evidenceScrubFailed,moveScript,newScriptId,orderedScenarioSteps,readScriptRun,recordsFor,reservedPlacements,runHitCap,scenariosForSave,scenarioShowsMockVariables,untrustedCount,type BatchLine} from './run-script.js';
+import {approveScriptTrust,pullScriptTrust,readSourceWorkspace,type FlowScriptTrust} from './run-script-client.js';
+import {batchWithScriptBlocks,blockDisplayMessage,blocksFor,evidenceScrubFailed,moveScript,newScriptId,orderedScenarioSteps,readScriptRun,recordsFor,reservedPlacements,runHitCap,scenariosForSave,scenarioShowsMockVariables,untrustedCount,type BatchLine,type ScriptRecord} from './run-script.js';
 import {RedactedText, type RunScriptModel} from './run-script-ui.js';
 const SHOW_ADVANCED_MODE=false;
 import type {ScriptRow,ScriptSourceWorkspace,ScriptTrust} from '../server/run-script-contract.js';
@@ -76,6 +76,7 @@ export function Scenarios({ token, deviceId, bundleId, launchBusy, onRunning, re
   const setMockPlan=useCallback((plan:MockPlan|undefined,error:string)=>{setMock(plan);setMockError(error);},[]);
   const [noWorkspace,setNoWorkspace]=useState(false);
   const [scriptTrust,setScriptTrust]=useState<ScriptTrust[]>([]);
+  const [flowScriptList,setFlowScriptList]=useState<FlowScriptTrust[]>([]);
   const [trustLoadFailed,setTrustLoadFailed]=useState(false);
   const [trustRetry,setTrustRetry]=useState(0);
   const [scriptSource,setScriptSource]=useState<ScriptSourceWorkspace>();
@@ -189,9 +190,9 @@ export function Scenarios({ token, deviceId, bundleId, launchBusy, onRunning, re
   const [dismissedDraft,setDismissedDraft]=useState(0);
   const [savedRevision,setSavedRevision]=useState(0);
   useEffect(()=>{
-    if(!workspaceId||!token){setScriptTrust([]);setTrustLoadFailed(false);return;}
+    if(!workspaceId||!token){setScriptTrust([]);setFlowScriptList([]);setTrustLoadFailed(false);return;}
     let cancelled=false;
-    pullScriptTrust(workspaceId,token).then(result=>{if(!cancelled){setScriptTrust(result.scripts);setScriptSource(result.sourceWorkspace);setTrustLoadFailed(false);}}).catch(()=>{if(!cancelled){setScriptTrust([]);setTrustLoadFailed(true);}});
+    pullScriptTrust(workspaceId,token).then(result=>{if(!cancelled){setScriptTrust(result.scripts);setFlowScriptList(result.flowScripts);setScriptSource(result.sourceWorkspace);setTrustLoadFailed(false);}}).catch(()=>{if(!cancelled){setScriptTrust([]);setFlowScriptList([]);setTrustLoadFailed(true);}});
     return ()=>{cancelled=true;};
   },[workspaceId,token,savedRevision,trustRetry]);
   const [draftError,setDraftError]=useState('');
@@ -355,6 +356,7 @@ export function Scenarios({ token, deviceId, bundleId, launchBusy, onRunning, re
     if(running||submitting||pickerBusy||launchBusy||!definitions.some(item=>!item.skipInRunAll))return;
     setResultsMode('batch');
     if(trustLoadFailed&&definitions.some(item=>(item.scripts??[]).some(row=>row.source.trim())))return;
+    if(flowScriptList.some(item=>item.origin==='imported'&&!item.trusted)){setRevealBlocks(true);return;}
     setSubmitting(true);setRunError('');
     try{
       const workspace=await save();
@@ -692,7 +694,7 @@ export function Scenarios({ token, deviceId, bundleId, launchBusy, onRunning, re
       const targetPath=definitions.find(item=>item.id===targetId)?.pathId??pathId;
       const rows=recordsFor(targetId,definitions.find(item=>item.id===targetId)?.scripts,scriptTrust);
       const reasons=blocksFor(rows,canvas?orderedScenarioSteps(canvas,targetPath):[],scriptTrust);
-      if(reasons.length){setRevealBlocks(true);return;}
+      if(reasons.length||flowScriptList.some(item=>item.origin==='imported'&&!item.trusted)){setRevealBlocks(true);return;}
       artifactSequence.current++; setArtifact(undefined);
     }
     setError(''); setSubmitting(true);
@@ -756,7 +758,9 @@ export function Scenarios({ token, deviceId, bundleId, launchBusy, onRunning, re
     } catch(error){setError(error instanceof Error?error.message:'Cannot add assertion.');}
   }
   const scriptRows=recordsFor(scenarioId,selectedScenario?.scripts,scriptTrust);
-  const scriptTrustCount=untrustedCount(scriptRows,scriptTrust);
+  const flowRows:ScriptRecord[]=flowScriptList.filter(item=>item.origin==='imported'&&!item.trusted).map(item=>({id:item.rowId,scenarioId:scenarioId||'flow',origin:item.origin,hash:item.hash,label:item.label,source:item.source,beforeStep:{index:1_000_000,fingerprint:'end'},flow:true}));
+  const combinedTrust=[...scriptTrust,...flowScriptList.map(({rowId,origin,trusted,hash})=>({rowId,origin,trusted,hash}))];
+  const scriptTrustCount=untrustedCount([...scriptRows,...flowRows],combinedTrust);
   const placements=reservedVisible?reservedPlacements({yaml,flows,scenarios:definitions,runtimeText:inputs}):[];
   const inputReserved=placements.find(item=>item.target==='scenario-input'||item.target==='parameters');
   const runtimeReserved=placements.find(item=>item.target==='runtime');
@@ -765,7 +769,7 @@ export function Scenarios({ token, deviceId, bundleId, launchBusy, onRunning, re
   const currentResults=Object.values(scriptRun.scriptSteps);
   const runIsCurrent=!!run&&(run.snapshot.scenario?.id===scenarioId||!run.snapshot.scenario);
   function patchScripts(id:string,update:(rows:ScriptRow[])=>ScriptRow[]){setDefinitions(current=>current.map(item=>item.id===id?{...item,scripts:update(item.scripts??[])}:item));}
-  const runScripts:RunScriptModel|undefined=scenarioId?{scenarioId,rows:scriptRows,trust:scriptTrust,results:runIsCurrent?currentResults:[],executionOrder:runIsCurrent?scriptRun.executionOrder:[],hasMock:scenarioShowsMockVariables(!!mock,selectedScenario?.mockResponseId,scriptRows,scriptTrust),revealBlocks,running:!!runIsCurrent&&run?.status==='running',passedRun:!!runIsCurrent&&run?.status==='passed',timedOut:runIsCurrent&&runHitCap(run),scrubFailed:runIsCurrent&&evidenceScrubFailed(run),failedAtScript:runIsCurrent&&currentResults.some(item=>item.status==='script-error'&&scriptRows.some(row=>row.id===item.rowId)),trustBlockCount:scriptTrustCount,trustLoadFailed,sourceWorkspace:scriptSource,onRetryTrust:()=>setTrustRetry(count=>count+1),onAdd:anchor=>{const id=newScriptId();patchScripts(scenarioId,rows=>[...rows,{id,beforeStep:anchor,label:'Run script',source:''}]);return id;},onUpdate:(rowId,patch)=>patchScripts(scenarioId,rows=>rows.map(row=>row.id===rowId?{...row,...patch}:row)),onMove:(rowId,direction,stepCount,fingerprintAt)=>patchScripts(scenarioId,rows=>{const next=moveScript(recordsFor(scenarioId,rows,scriptTrust),rowId,direction,stepCount,fingerprintAt);return next?next.map(({id,label,source,beforeStep})=>({id,label,source,beforeStep})):rows;}),onDelete:rowId=>patchScripts(scenarioId,rows=>rows.filter(row=>row.id!==rowId)),onReplace:rows=>patchScripts(scenarioId,()=>rows),onTrust:async rowId=>{const row=scriptRows.find(item=>item.id===rowId);if(!row||!workspaceId)throw new Error('Script trust was not saved.');const saved=await approveScriptTrust({workspace:workspaceId,rowId,hash:row.hash,token});setScriptTrust(current=>[...current.filter(item=>item.rowId!==saved.rowId),saved]);},onStop:()=>void cancel(),onRunAgain:()=>void submit(true),onOpenLog:()=>{setResultsMode('run');setFocusLog(true);openPanel('results');}}:undefined;
+  const runScripts:RunScriptModel|undefined=scenarioId?{scenarioId,rows:scriptRows,flowRows,trust:combinedTrust,results:runIsCurrent?currentResults:[],executionOrder:runIsCurrent?scriptRun.executionOrder:[],hasMock:scenarioShowsMockVariables(!!mock,selectedScenario?.mockResponseId,scriptRows,scriptTrust),revealBlocks,running:!!runIsCurrent&&run?.status==='running',passedRun:!!runIsCurrent&&run?.status==='passed',timedOut:runIsCurrent&&runHitCap(run),scrubFailed:runIsCurrent&&evidenceScrubFailed(run),failedAtScript:runIsCurrent&&currentResults.some(item=>item.status==='script-error'&&scriptRows.some(row=>row.id===item.rowId)),trustBlockCount:scriptTrustCount,trustLoadFailed,sourceWorkspace:scriptSource,onRetryTrust:()=>setTrustRetry(count=>count+1),onAdd:anchor=>{const id=newScriptId();patchScripts(scenarioId,rows=>[...rows,{id,beforeStep:anchor,label:'Run script',source:''}]);return id;},onUpdate:(rowId,patch)=>patchScripts(scenarioId,rows=>rows.map(row=>row.id===rowId?{...row,...patch}:row)),onMove:(rowId,direction,stepCount,fingerprintAt)=>patchScripts(scenarioId,rows=>{const next=moveScript(recordsFor(scenarioId,rows,scriptTrust),rowId,direction,stepCount,fingerprintAt);return next?next.map(({id,label,source,beforeStep})=>({id,label,source,beforeStep})):rows;}),onDelete:rowId=>patchScripts(scenarioId,rows=>rows.filter(row=>row.id!==rowId)),onReplace:rows=>patchScripts(scenarioId,()=>rows),onTrust:async rowId=>{const row=scriptRows.find(item=>item.id===rowId)??flowRows.find(item=>item.id===rowId);if(!row||!workspaceId)throw new Error('Script trust was not saved.');const saved=await approveScriptTrust({workspace:workspaceId,rowId,hash:row.hash,token});if(row.flow)setFlowScriptList(current=>current.map(item=>item.rowId===saved.rowId?{...item,origin:saved.origin,trusted:saved.trusted,hash:saved.hash}:item));else setScriptTrust(current=>[...current.filter(item=>item.rowId!==saved.rowId),saved]);},onStop:()=>void cancel(),onRunAgain:()=>void submit(true),onOpenLog:()=>{setResultsMode('run');setFocusLog(true);openPanel('results');}}:undefined;
   const batchLines=batch?batchWithScriptBlocks(definitions.filter(item=>!item.skipInRunAll).map(item=>item.id),batch.entries as BatchLine[],scriptBlockMap(),new Map(definitions.map(item=>[item.id,item.name]))):undefined;
   function openAiSettings(returnTo?:HTMLElement){aiReturn.current=returnTo??null;aiReturnPending.current=false;ai.closeVersions();openPanel('settings');setAiSettingsOpen(true);setAiFocus(value=>value+1);}
   function closeAiSettings(){aiReturnPending.current=true;closePanel('settings');setAiSettingsOpen(false);}
