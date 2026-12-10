@@ -60,7 +60,7 @@ test('scenario authoring does not host the simulator state or a floating Run con
  const document=new JSDOM(renderToStaticMarkup(createElement(Scenarios,{token:'',deviceId:'',bundleId:'',launchBusy:false,onRunning:()=>{}}))).window.document;
  assert.equal(document.querySelector('.run-toolbar'),null);
  assert.equal(document.querySelector('[aria-label="Scenario run controls"]'),null);
- assert.doesNotMatch(document.body.textContent!,/Simulator connected|Simulator not ready/);
+ assert.doesNotMatch(document.body.textContent!,/No booted simulator|booted · No app selected|connected for/);
  assert.equal(document.querySelector('.picker'),null);
  const stale=new JSDOM(renderToStaticMarkup(createElement(Scenarios,{token:'',deviceId:'remembered-device',bundleId:'',launchBusy:false,onRunning:()=>{},simulatorConnected:true}))).window.document;
  assert.equal(stale.querySelector('[aria-label="Run scenario"]'),null,'A remembered connection without a runner token must not offer Run scenario');
@@ -78,7 +78,7 @@ test('opening a floating control closes the previous floating popover',async()=>
  try{
   await act(async()=>root.render(createElement(App)));
   const device=dom.window.document.querySelector<HTMLDetailsElement>('.device-toolbar')!;
-  assert.match(device.querySelector('summary')?.textContent??'',/Simulator not ready/);
+  assert.match(device.querySelector('summary')?.textContent??'',/No booted simulator/);
   assert.equal(device.querySelector('[role="alert"]')?.textContent,'Runner unavailable','Runner details belong inside the simulator popup, clear of authoring controls');
   assert.equal(dom.window.document.querySelector('.workbench>main>.notice'),null);
   await act(async()=>dom.window.document.querySelector<HTMLButtonElement>('[data-testid="scenario-bar-trigger"]')!.click());
@@ -114,7 +114,9 @@ test('the simulator state button names the connected app and opens the simulator
  try{
   await act(async()=>root.render(createElement(App)));
   const summary=()=>document.querySelector<HTMLElement>('.simulator-state')!;
-  assert.equal(summary().textContent,'Simulator not ready');
+  assert.equal(summary().textContent,'iPhone 16 booted · No app selected');
+  assert.equal(summary().querySelector('.simulator-state-dot')?.classList.contains('booted'),true);
+  assert.equal(summary().querySelector('.simulator-state-dot')?.classList.contains('connected'),false);
   assert.equal(document.querySelector('.run-toolbar'),null);
   assert.equal([...document.querySelectorAll('summary')].some(node=>node.textContent==='Simulator & app'),false);
   const app=document.querySelector<HTMLSelectElement>('#installed-app')!;

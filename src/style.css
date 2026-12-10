@@ -726,6 +726,7 @@ input:disabled,select:disabled,textarea:disabled{color:var(--muted);background:v
 .simulator-state::-webkit-details-marker{display:none}
 .simulator-state span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .simulator-state-dot{width:8px;height:8px;flex:none;border:1.5px solid var(--text);border-radius:50%;background:transparent}
+.simulator-state-dot.booted{background:#e09a2b;border-color:#e09a2b}
 .simulator-state-dot.connected{background:#1f9d55;border-color:#1f9d55}
 .simulator-popover{position:relative;display:block;width:max-content;max-width:min(480px,calc(100vw - 48px));margin:8px 0 0 auto;background:var(--surface);border:1px solid var(--border);border-radius:18px;box-shadow:var(--shadow);max-height:calc(100dvh - 96px);overflow:auto;text-align:left}
 .simulator-close{position:absolute;top:8px;right:8px;z-index:1;display:inline-flex;align-items:center;justify-content:center;width:44px;height:44px;margin:0;padding:0;border:0;border-radius:8px;background:transparent;color:var(--muted)}
